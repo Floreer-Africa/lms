@@ -19,7 +19,7 @@
 							:debounce="300"
 							class="flex-1"
 						/>
-						<FileUploader
+						<ChunkedFileUploader
 							:fileTypes="['image/*']"
 							:private="false"
 							:validateFile="validateFile"
@@ -38,7 +38,7 @@
 									</Button>
 								</div>
 							</template>
-						</FileUploader>
+						</ChunkedFileUploader>
 					</div>
 					<div
 						v-if="hasImages"
@@ -94,44 +94,32 @@
 	</Popover>
 </template>
 <script setup>
-import {
-	Popover,
-	TextInput,
-	FileUploader,
-	Button,
-	createResource,
-} from 'frappe-ui'
-import { computed, ref, watch } from 'vue'
+import { Popover, TextInput, Button } from 'frappe-ui'
+import ChunkedFileUploader from '@/components/Controls/ChunkedFileUploader.vue'
+import { computed, reactive, ref } from 'vue'
+import { refDebounced } from '@vueuse/core'
+import { useFrappeGetCall } from '@/data'
 import { safeUrl } from '@/utils/safeUrl'
 
 const search = ref(null)
 const emit = defineEmits(['select'])
 
-const images = createResource({
-	url: 'lms.lms.api.get_unsplash_photos',
-	makeParams: () => {
-		return {
-			keyword: search.value,
-		}
-	},
-	auto: true,
-	debounce: 500,
+const keyword = refDebounced(search, 500)
+const photos = useFrappeGetCall('lms.unsplash.get_photos', () => ({
+	keyword: keyword.value,
+}))
+const images = reactive({
+	data: computed(() => photos.data.value?.message),
+	loading: photos.isValidating,
 })
 
 const hasImages = computed(() => images.data?.length > 0)
 
-// `auto: true` calls the *debounced* fetch, so `loading` stays false for the
-// whole debounce window. Keying the empty state off `loading` alone told a
-// correctly configured site its Unsplash key was missing for those 500ms.
+// `loading` stays false for the whole debounce window. Keying the empty state
+// off `loading` alone told a correctly configured site its Unsplash key was
+// missing for those 500ms.
 const hasFetched = computed(
 	() => images.data !== null && images.data !== undefined
-)
-
-watch(
-	() => search.value,
-	() => {
-		images.reload()
-	}
 )
 
 const saveImage = (file) => {

@@ -1,4 +1,5 @@
-import { call, toast } from 'frappe-ui'
+import { toast } from 'frappe-ui'
+import { useFrappe } from '@/data'
 import { audioUploadExtensions } from '@/utils/audio'
 import { markRaw } from 'vue'
 import FlowIcon from '@/components/Icons/FlowIcon.vue'
@@ -6,6 +7,7 @@ import { ASSESSMENT_BLOCK_SELECTOR } from '@/utils/blockMount'
 import { Quiz } from '@/utils/quiz'
 import { AI_BLOCK_KINDS, aiLessonTool } from '@/utils/aiLessonBlock'
 import { Program } from '@/utils/program'
+import { RUNS_PAUSED } from '@/pages/ProgrammingExercises/exerciseRunFlow'
 import { Assignment } from '@/utils/assignment'
 import { Upload } from '@/utils/upload'
 import { Markdown } from '@/utils/markdownParser'
@@ -54,13 +56,7 @@ export function formatTime(timeString) {
 	if (!timeString) return ''
 	const [hour, minute] = timeString.split(':').map(Number)
 	const dummyDate = new Date(0, 0, 0, hour, minute)
-	return dayjs(dummyDate).format('h:mm A')
-}
-
-export function formatNumber(number) {
-	return number.toLocaleString('en-IN', {
-		maximumFractionDigits: 0,
-	})
+	return dayjs(dummyDate).format('LT')
 }
 
 export function formatNumberIntoCurrency(number, currency) {
@@ -110,17 +106,6 @@ export function getFileSize(file_size) {
 		return (value / 1024).toFixed(2) + 'K'
 	}
 	return value
-}
-
-export function getImgDimensions(imgSrc) {
-	return new Promise((resolve) => {
-		let img = new Image()
-		img.onload = function () {
-			let { width, height } = img
-			resolve({ width, height, ratio: width / height })
-		}
-		img.src = imgSrc
-	})
 }
 
 const INLINE_TOOLBAR_ORDER = [
@@ -189,6 +174,8 @@ export function getEditorTools(
 		program: {
 			class: Program,
 			config: { studentView },
+			// Exercises already in a lesson still show; none can be added.
+			...(RUNS_PAUSED ? { toolbox: false } : {}),
 		},
 		markdown: {
 			class: Markdown,
@@ -520,13 +507,15 @@ const getSidebarItems = (forMobile = false) => {
 				{
 					label: 'Contact Us',
 					icon: settings.data?.contact_us_url ? 'Headset' : 'Mail',
-					to: settings.data?.contact_us_url
-						? settings.data?.contact_us_url
-						: settings.data?.contact_us_email,
+					// The address stays on the server; the form posts to send_contact_us_email.
+					to: settings.data?.contact_us_url,
+					action: settings.data?.contact_us_url
+						? undefined
+						: 'contactForm',
 					condition: () => {
 						return (
 							(!forMobile &&
-								settings?.data?.contact_us_email &&
+								settings?.data?.has_contact_email &&
 								userResource?.data) ||
 							settings?.data?.contact_us_url
 						)
@@ -543,7 +532,7 @@ const getSidebarItems = (forMobile = false) => {
 					icon: 'CircleHelp',
 					to: 'Quizzes',
 					condition: () => {
-						return !forMobile && isAdmin()
+						return !forMobile && canReviewAssessments()
 					},
 					activeFor: [
 						'Quizzes',
@@ -560,7 +549,7 @@ const getSidebarItems = (forMobile = false) => {
 					icon: 'Pencil',
 					to: 'Assignments',
 					condition: () => {
-						return !forMobile && isAdmin()
+						return !forMobile && canReviewAssessments()
 					},
 					activeFor: [
 						'Assignments',
@@ -573,7 +562,7 @@ const getSidebarItems = (forMobile = false) => {
 					icon: 'Code',
 					to: 'ProgrammingExercises',
 					condition: () => {
-						return !forMobile && isAdmin()
+						return !forMobile && canReviewAssessments()
 					},
 					activeFor: [
 						'ProgrammingExercises',
@@ -586,23 +575,12 @@ const getSidebarItems = (forMobile = false) => {
 	]
 }
 
-const isAdmin = () => {
-	const { userResource } = usersStore()
-	return (
-		userResource?.data?.is_instructor ||
-		userResource?.data?.is_moderator ||
-		userResource.data?.is_evaluator
-	)
-}
-
 const checkIfCanAddProgram = (forMobile = false) => {
 	const { userResource } = usersStore()
 	const { programs } = useSettings()
 	if (!userResource.data) return false
 	if (forMobile) return false
-	if (userResource?.data?.is_moderator || userResource?.data?.is_instructor) {
-		return true
-	}
+	if (userResource.data.can_create_program) return true
 	return (
 		programs.data?.enrolled.length > 0 ||
 		programs.data?.published.length > 0
@@ -620,22 +598,6 @@ export function getFormattedDateRange(
 	return `${dayjs(startDate).format(format)} - ${dayjs(endDate).format(
 		format
 	)}`
-}
-
-export function getLineStartPosition(string, position) {
-	const charLength = 1
-	let char = ''
-
-	while (char !== '\n' && position > 0) {
-		position = position - charLength
-		char = string.substr(position, charLength)
-	}
-
-	if (char === '\n') {
-		position += 1
-	}
-
-	return position
 }
 
 export function singularize(word) {
@@ -791,11 +753,11 @@ export { sanitizeRichHTML } from './sanitizeRichHTML'
 
 export const canCreateCourse = () => {
 	const { userResource } = usersStore()
-	return (
-		!readOnlyMode &&
-		(userResource.data?.is_instructor || userResource.data?.is_moderator)
-	)
+	return !readOnlyMode && Boolean(userResource.data?.can_create_course)
 }
+
+const canReviewAssessments = () =>
+	Boolean(usersStore().userResource.data?.can_review_assessments)
 
 // Plyr setup lives in ./plyr (a lean module that only pulls in Plyr + the
 // settings store) so it stays importable/testable without index.js's heavy
@@ -816,15 +778,16 @@ export const createLMSCategory = (name) => {
 }
 
 const insertCategory = (name) => {
-	return call('frappe.client.insert', {
-		doc: {
-			doctype: 'LMS Category',
-			category: name,
-		},
-	})
-		.then((data) => {
+	return useFrappe()
+		.call.post('frappe.client.insert', {
+			doc: {
+				doctype: 'LMS Category',
+				category: name,
+			},
+		})
+		.then(({ message }) => {
 			toast.success(__('Category created successfully'))
-			return data.name
+			return message.name
 		})
 		.catch((err) => {
 			toast.error(
@@ -883,34 +846,37 @@ export const cleanError = (message) => {
 }
 
 export const getMetaInfo = (type, route, meta) => {
-	return call('lms.lms.api.get_meta_info', {
-		type: type,
-		route: route,
-	}).then((data) => {
-		if (data.length) {
-			data.forEach((row) => {
-				if (row.key == 'description') {
-					meta.description = row.value
-				} else if (row.key == 'keywords') {
-					meta.keywords = row.value
-				}
-			})
-		}
-	})
+	return useFrappe()
+		.call.get('lms.lms.page_meta.get_meta_info', { type, route })
+		.then(({ message: data }) => {
+			if (data.length) {
+				data.forEach((row) => {
+					if (row.key == 'description') {
+						meta.description = row.value
+					} else if (row.key == 'keywords') {
+						meta.keywords = row.value
+					}
+				})
+			}
+		})
 }
 
 export const updateMetaInfo = (type, route, meta) => {
-	return call('lms.lms.api.update_meta_info', {
-		meta_type: type,
-		route: route,
-		meta_tags: [
-			{ key: 'description', value: meta.description },
-			{ key: 'keywords', value: meta.keywords },
-		],
-	}).catch((error) => {
-		toast.error(__('Failed to update meta tags {0}').format(error))
-		console.error(error)
-	})
+	return useFrappe()
+		.call.post('lms.lms.page_meta.update_meta_info', {
+			meta_type: type,
+			route: route,
+			meta_tags: [
+				{ key: 'description', value: meta.description },
+				{ key: 'keywords', value: meta.keywords },
+			],
+		})
+		.catch((error) => {
+			toast.error(
+				__('Failed to update meta tags {0}').format(error.message)
+			)
+			console.error(error)
+		})
 }
 
 const getRootNode = (selector = '#editor') => {

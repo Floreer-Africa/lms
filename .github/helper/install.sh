@@ -58,7 +58,8 @@ if [ "$INSTALL_STAGE" = "all" ] || [ "$INSTALL_STAGE" = "bench" ]; then
   fi
 
   printf '[client]\nskip-ssl\n' > ~/.my.cnf
-  mariadb --host "$DB_HOST" --port "$DB_PORT" -u root -p"$DB_ROOT_PASSWORD" -e "SET GLOBAL character_set_server = 'utf8mb4'; SET GLOBAL collation_server = 'utf8mb4_unicode_ci'; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0"
+  # Pilot and Frappe Cloud turn innodb_snapshot_isolation off; MariaDB 11.8 has it on.
+  mariadb --host "$DB_HOST" --port "$DB_PORT" -u root -p"$DB_ROOT_PASSWORD" -e "SET GLOBAL character_set_server = 'utf8mb4'; SET GLOBAL collation_server = 'utf8mb4_unicode_ci'; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0; SET GLOBAL innodb_snapshot_isolation = OFF"
 
   [ "$INSTALL_STAGE" = "bench" ] && exit 0
 fi
@@ -86,7 +87,7 @@ if [ "${SITE_HIT:-false}" = "true" ] && [ -f "$snapshot_dir/dump.sql" ] && [ -d 
   pilot frappe --site "$SITE" migrate
 else
   pilot new-site "$SITE" --admin-password admin --apps frappe payments lms --skip-assets
-  jq '. + {allow_tests: true, block_endpoints: 1}' \
+  jq '. + {allow_tests: true}' \
     "sites/$SITE/site_config.json" > "${RUNNER_TEMP:-/tmp}/site_config.json"
   mv "${RUNNER_TEMP:-/tmp}/site_config.json" "sites/$SITE/site_config.json"
   db_name=$(jq -r '.db_name' "sites/$SITE/site_config.json")

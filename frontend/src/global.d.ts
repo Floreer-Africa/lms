@@ -18,8 +18,12 @@ declare global {
 		flow?: { toggle: () => void }
 		// Session CSRF token from the boot (guests too); for beacons, which cannot set headers.
 		csrf_token?: string
-		// Frappe 17's upload_file takes chunks; before it, lms.lms.uploads.upload_file does.
-		frappe_takes_upload_chunks?: boolean
+		/** Bytes per request for an upload bigger than this; site config `file_chunk_size`. */
+		file_chunk_size?: number
+		/** Bytes; System Settings `max_file_size`. */
+		max_file_size?: number
+		// Else to lms.lms.uploads.upload_file: Frappe's takes no chunks before 17, and refuses learners some media.
+		uploads_through_frappe?: boolean
 	}
 }
 

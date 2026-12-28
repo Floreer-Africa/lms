@@ -426,7 +426,6 @@ import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import {
 	Avatar,
 	Button,
-	call,
 	LoadingIndicator,
 	Popover,
 	Progress,
@@ -438,9 +437,11 @@ import FlowChat from '@/components/AI/FlowChat.vue'
 import CharacterAvatar from '@/components/AI/CharacterAvatar.vue'
 import ProgressTiles from '@/components/AI/ProgressTiles.vue'
 import { useOpening } from '@/composables/useOpening'
+import { useFrappe } from '@/data'
 import { preferredMode, useVoice } from '@/composables/useVoice'
 import { CAST_NAMES, castTrait, isCastKey } from '@/utils/characters'
 import { countsAsReply } from '@/utils/lessonChat'
+import { resourceErrorMessage } from '@/utils/resource'
 
 const props = withDefaults(
 	defineProps<{
@@ -501,12 +502,15 @@ const allCovered = computed(
 	() => points.value.length > 0 && covered.value.length >= points.value.length
 )
 const ended = computed(() => outOfReplies.value || allCovered.value)
+const { call } = useFrappe()
 const loadPoints = async () => {
 	if (!session.value) return
 	try {
-		covered.value = (await call('lms.lms.ai.api.roleplay_points', {
-			session: session.value,
-		})) as number[]
+		const { message } = await call.get<{ message: number[] }>(
+			'lms.lms.ai.api.roleplay_points',
+			{ session: session.value }
+		)
+		covered.value = message
 	} catch {
 		covered.value = []
 	}
@@ -597,7 +601,7 @@ const start = async () => {
 		turns.value = 0
 		stage.value = 'chat'
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 	} finally {
 		starting.value = false
 	}
@@ -615,7 +619,7 @@ const finish = async () => {
 		stage.value = 'result'
 		emit('refresh')
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 	} finally {
 		finishing.value = false
 	}

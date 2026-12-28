@@ -1,7 +1,8 @@
 import { computed, inject, onBeforeUnmount, ref, watch, type Ref } from 'vue'
-import { call } from 'frappe-ui'
+import { useFrappe } from '@/data'
 import type { Socket } from 'socket.io-client'
 import { withLearnerKey } from '@/utils/momentKey'
+import { resourceErrorMessage } from '@/utils/resource'
 
 export interface Moment {
 	id: string
@@ -144,6 +145,7 @@ export function useFlowChat(
 	} = {}
 ) {
 	const socket = inject<Socket>('$socket')
+	const { call } = useFrappe()
 	const rows = ref<FlowRow[]>([])
 	const partial = ref('')
 	const activeTool = ref<string | null>(null)
@@ -370,7 +372,7 @@ export function useFlowChat(
 		try {
 			// The active view is a snapshot; catching up from a cursor needs every row since it.
 			// Through Learning: Flow refuses website users, and learners often are.
-			const data = await call('lms.lms.ai.api.session_entries', {
+			const { message: data } = await call.post('lms.lms.ai.api.session_entries', {
 				session: session.value,
 				since: cursor,
 				path: cursor ? 'all' : 'active',
@@ -480,7 +482,7 @@ export function useFlowChat(
 		justSentAt = Date.now() / 1000
 		justSent.value = text
 		try {
-			await call(runMethod, {
+			await call.post(runMethod, {
 				session: session.value,
 				message: text,
 				...(spoken && runMethod !== `${API}.run` ? { spoken: 1 } : {}),
@@ -492,7 +494,7 @@ export function useFlowChat(
 			// that, and the message stays until the server's copy comes.
 			if (sending) justSent.value = null
 			running.value = false
-			error.value = (err as Error)?.message ?? String(err)
+			error.value = resourceErrorMessage(err)
 		} finally {
 			sending = false
 		}

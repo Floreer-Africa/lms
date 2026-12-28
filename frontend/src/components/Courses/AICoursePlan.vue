@@ -259,7 +259,8 @@ import {
 	useTemplateRef,
 	watch,
 } from 'vue'
-import { Button, call, FormControl, LoadingIndicator, toast } from 'frappe-ui'
+import { Button, dialog, FormControl, LoadingIndicator, toast } from 'frappe-ui'
+import { useFrappe } from '@/data'
 import AddMaterialMenu from '@/components/Courses/AddMaterialMenu.vue'
 import CourseOutline from '@/components/CourseOutline.vue'
 import MaterialList from '@/components/Courses/MaterialList.vue'
@@ -277,10 +278,12 @@ import {
 	COURSE_BUSY,
 	type BeforeCourseMove,
 } from '@/utils/courseRename'
-import { createDialog } from '@/utils/dialogs'
-import type { CourseDetails, Resource } from '@/types'
+import type { CourseRecord } from '@/types'
+import { resourceErrorMessage } from '@/utils/resource'
 
-const props = defineProps<{ course: Resource<CourseDetails | null> }>()
+const { call } = useFrappe()
+
+const props = defineProps<{ course: CourseRecord }>()
 
 const ai = ref<Record<string, any> | null>(null)
 const goal = ref('')
@@ -348,10 +351,12 @@ const saveCourse = (values: () => Record<string, unknown>) => {
 	const turn = saving.then(async () => {
 		const due = ai.value ? values() : {}
 		if (!Object.keys(due).length) return null
-		ai.value = await call('lms.lms.ai.api.save_ai_course', {
-			course: ai.value!.name,
-			values: due,
-		})
+		ai.value = (
+			await call.post('lms.lms.ai.api.save_ai_course', {
+				course: ai.value!.name,
+				values: due,
+			})
+		).message
 		return ai.value
 	})
 	saving = turn.catch(() => null)
@@ -376,7 +381,7 @@ const saveAbout = async () => {
 		)
 		keepFormInStep()
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 	}
 }
 
@@ -389,7 +394,7 @@ const goalValues = (): Record<string, unknown> =>
 const saveGoal = () =>
 	saveCourse(goalValues)
 		.then(keepFormInStep)
-		.catch((err: Error) => toast.error(err.message))
+		.catch((err) => toast.error(resourceErrorMessage(err)))
 
 /** Saves what was typed and not yet saved, with the goal, in one save. */
 const saveTyped = async (values: Record<string, string>) => {
@@ -398,7 +403,7 @@ const saveTyped = async (values: Record<string, string>) => {
 		// A blur as the page moves then finds nothing left to save.
 		keepFormInStep()
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 	}
 }
 
@@ -408,7 +413,7 @@ const saveCategory = async (category: string) => {
 		await saveCourse(() => ({ category }))
 		keepFormInStep()
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 	}
 }
 
@@ -430,15 +435,17 @@ const saveHeading = async (field: HeadingField) => {
 		// The page header and breadcrumb show the title too.
 		if (field === 'title') props.course.reload()
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 		heading[field] = ai.value?.[field] || ''
 	}
 }
 
 const load = async () => {
-	ai.value = await call('lms.lms.ai.api.get_ai_course', {
-		course: props.course.data?.name,
-	})
+	ai.value = (
+		await call.post('lms.lms.ai.api.get_ai_course', {
+			course: props.course.data?.name,
+		})
+	).message
 	fillHeading()
 	if (!goal.value) goal.value = ai.value?.ai_goal || ''
 }
@@ -471,7 +478,7 @@ const askToRebuild = () => {
 	const count = ai.value?.started_learners || 0
 	const started = Boolean(ai.value?.started)
 	const own = planLessons.value.filter((l) => l.own).length
-	createDialog({
+	dialog.confirm({
 		title: started
 			? __('Rebuild and reset progress?')
 			: __('Rebuild the plan?'),
@@ -515,13 +522,13 @@ const rebuild = async (resetProgress: boolean) => {
 	rebuilding.value = true
 	try {
 		await saveCourse(goalValues)
-		await call('lms.lms.ai.api.draft_plan', {
+		await call.post('lms.lms.ai.api.draft_plan', {
 			course: ai.value!.name,
 			reset_progress: resetProgress ? 1 : 0,
 		})
 		await load()
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 		// A refusal means the course changed under this page, such as a learner starting it.
 		await load().catch(() => null)
 	} finally {

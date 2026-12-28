@@ -101,18 +101,11 @@
 		<!-- On a phone the notes come up from the bottom, with the room to read them. -->
 		<BottomSheet
 			v-if="isMobile"
-			v-model="showIdeas"
-			:ariaLabel="__('Key ideas')"
+			v-model:open="showIdeas"
+			:title="__('Key ideas')"
 			data-testid="key-ideas-sheet"
 		>
-			<template #header>
-				<div>
-					<div class="text-p-lg-semibold text-ink-gray-9">
-						{{ __('Key ideas') }}
-					</div>
-					<div class="mt-0.5 text-p-xs text-ink-gray-6">{{ coveredLabel }}</div>
-				</div>
-			</template>
+			<div class="px-4 pb-1 text-p-xs text-ink-gray-6">{{ coveredLabel }}</div>
 			<KeyIdeas :ideas="ideas" class="px-3" />
 		</BottomSheet>
 		<div v-if="!session" class="flex-1 overflow-y-auto">
@@ -164,7 +157,7 @@
 						@click="start"
 					/>
 				</div>
-				<template v-if="canListen && !ready">
+				<template v-if="showModePicker && !ready">
 					<p class="mt-6 text-p-sm text-ink-gray-7">
 						{{ __('How would you like to talk?') }}
 					</p>
@@ -264,14 +257,13 @@
 <script setup lang="ts">
 import { lessonApi } from '@/utils/lessonApi'
 import { computed, inject, nextTick, onBeforeUnmount, ref } from 'vue'
-import { Button, Popover, toast } from 'frappe-ui'
+import { BottomSheet, Button, Popover, dialog, toast } from 'frappe-ui'
 import type { Socket } from 'socket.io-client'
 import FlowChat from '@/components/AI/FlowChat.vue'
 import InfoTip from '@/components/InfoTip.vue'
 import CharacterAvatar from '@/components/AI/CharacterAvatar.vue'
 import KeyIdeas, { type KeyIdea } from '@/components/AI/KeyIdeas.vue'
 import ProgressTiles from '@/components/AI/ProgressTiles.vue'
-import BottomSheet from '@/components/BottomSheet.vue'
 import { useScreenSize } from '@/utils/composables'
 import { useOpening } from '@/composables/useOpening'
 import {
@@ -282,7 +274,7 @@ import {
 } from '@/composables/useVoice'
 import { TUTOR_NAME } from '@/utils/characters'
 import { toolLabels } from '@/utils/lessonChat'
-import { createDialog } from '@/utils/dialogs'
+import { resourceErrorMessage } from '@/utils/resource'
 
 const props = withDefaults(
 	defineProps<{
@@ -300,7 +292,10 @@ const socket = inject<Socket>('$socket')
 
 const { canListen } = useVoice()
 // Typing is the first choice and the one a learner starts on; Speak stays a tap away.
-const mode = ref<VoiceMode>(preferredMode() || 'type')
+const savedMode = preferredMode()
+const mode = ref<VoiceMode>(savedMode || 'type')
+// A learner who chose before starts in that mode and switches from the chat.
+const showModePicker = canListen && !savedMode
 const modes = [
 	{ value: 'type' as const, label: __('Type'), icon: 'lucide-keyboard' },
 	{ value: 'speak' as const, label: __('Speak'), icon: 'lucide-mic' },
@@ -382,7 +377,7 @@ const start = async () => {
 		resumed.value = false
 		emit('refresh')
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 	} finally {
 		starting.value = false
 	}
@@ -390,7 +385,7 @@ const start = async () => {
 
 // Starting over opens a new conversation and unticks the key ideas, so it is asked for twice.
 const startOver = () =>
-	createDialog({
+	dialog.confirm({
 		title: __('Start this lesson over?'),
 		message: __(
 			'{0} starts again from the beginning, and the key ideas you have covered are cleared.'

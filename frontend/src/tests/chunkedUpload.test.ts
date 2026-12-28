@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { translate } from './helpers/translate'
 import { CHUNK_SIZE, uploadFile } from '@/utils/chunkedUpload'
 import { uploadZip, ZIP_UPLOAD_ENDPOINT } from '@/utils/zipUpload'
 
-vi.stubGlobal('__', translate)
 
 const respond = (status: number, body: unknown) =>
 	Promise.resolve(new Response(JSON.stringify(body), { status }))
@@ -12,7 +10,6 @@ describe('chunked uploads', () => {
 	afterEach(() => vi.unstubAllGlobals())
 
 	it('sends each chunk with its offset so no request passes the server body limit', async () => {
-		vi.stubGlobal('__', translate)
 		const fetchMock = vi.fn(() => respond(200, { message: null }))
 		fetchMock.mockImplementationOnce(() => respond(200, { message: null }))
 		fetchMock.mockImplementationOnce(() => respond(200, { message: null }))
@@ -50,7 +47,6 @@ describe('chunked uploads', () => {
 	})
 
 	it('stops at a refused chunk and throws the server message', async () => {
-		vi.stubGlobal('__', translate)
 		const message = 'File size exceeded the maximum allowed size of 1 MB'
 		const fetchMock = vi.fn(() =>
 			respond(417, {
@@ -69,10 +65,9 @@ describe('chunked uploads', () => {
 		[true, '/api/method/upload_file'],
 		[false, '/api/method/lms.lms.uploads.upload_file'],
 	])(
-		'sends a file to the upload_file that takes chunks (Frappe 17: %s)',
-		async (frappeTakesChunks, endpoint) => {
-			vi.stubGlobal('__', translate)
-			vi.stubGlobal('frappe_takes_upload_chunks', frappeTakesChunks)
+		'sends a file to the upload_file the caller may use (Frappe\'s: %s)',
+		async (throughFrappe, endpoint) => {
+			vi.stubGlobal('uploads_through_frappe', throughFrappe)
 			const fetchMock = vi.fn(() =>
 				respond(200, { message: { file_url: '/files/a.mp4' } }),
 			)

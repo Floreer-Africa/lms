@@ -1,6 +1,7 @@
 """A learner's conversation with Lumi or a role-play character: opening it with its brief, sending
 their replies, holding each turn to one question, and reading the transcript back."""
 
+import datetime
 import hashlib
 import json
 import re
@@ -8,12 +9,16 @@ import time
 
 import frappe
 from frappe import _
+from frappe.model.document import Document
 from frappe.utils import cint, now_datetime, time_diff_in_seconds
 
-from lms.lms.ai import characters, course_plan, learner, material, one_question, owner, setup
+from lms.lms.ai import characters, course_plan, ideas, learner, material, one_question, owner, setup
+from lms.lms.ai.moments import exercise_shown
+from lms.lms.ai.prompts import ALL_COVERED_NOTE, LAST_REPLY_NOTE, SYSTEM_NOTE
+from lms.lms.ai.tools import _search, free_turn_moment
 
 
-def open_tutor(title: str, member: str, brief: str):
+def open_tutor(title: str, member: str, brief: str) -> Document:
 	"""Open Lumi's teaching session for a lesson, with its brief."""
 	if not frappe.db.exists("Flow Agent", setup.TUTOR):
 		with owner.as_system():
@@ -22,7 +27,7 @@ def open_tutor(title: str, member: str, brief: str):
 
 
 def tutor_brief(
-	course,
+	course: Document,
 	member: str,
 	key_ideas: list[dict],
 	practice: dict,
@@ -58,7 +63,7 @@ def tutor_brief(
 	)
 
 
-def learner_session(agent: str, title: str, member: str, brief: str | None = None):
+def learner_session(agent: str, title: str, member: str, brief: str | None = None) -> Document:
 	"""A conversation the learner owns but drives only through Learning. It is opened, and its brief
 	sent, as the system: learners hold no create or write on Flow Session, so Flow's own API cannot
 	start or steer one around Learning's checks. Owned by them, they can read it, and Flow runs its
@@ -87,7 +92,7 @@ PASSAGE_CHARS = 900
 PASSAGES_PER_IDEA = 2
 
 
-def _idea_passages(course, key_ideas: list[dict]) -> dict[int, list[str]]:
+def _idea_passages(course: str, key_ideas: list[dict]) -> dict[int, list[str]]:
 	"""What the material says for each key idea. Lumi searched for it mid-lesson, and every
 	search made the learner wait, so it is found once per plan, before the lesson, and kept."""
 	if not material.has_material(course.name):
@@ -95,8 +100,6 @@ def _idea_passages(course, key_ideas: list[dict]) -> dict[int, list[str]]:
 	key = _passages_key(course, key_ideas)
 	found = frappe.cache.get_value(key)
 	if found is None:
-		from lms.lms.ai.tools import _search
-
 		found = {}
 		for idea in key_ideas:
 			hits = _search(course.knowledge_base, f"{idea['heading']}. {idea['body']}")[:PASSAGES_PER_IDEA]
@@ -105,7 +108,7 @@ def _idea_passages(course, key_ideas: list[dict]) -> dict[int, list[str]]:
 	return found
 
 
-def _passages_key(course, key_ideas: list[dict]) -> str:
+def _passages_key(course: str, key_ideas: list[dict]) -> str:
 	"""One key for the same ideas over the same material, so only the first lesson searches.
 	It was built with `frappe.generate_hash`, which is random: every lesson searched again.
 	The material is counted by what has been read in full, with its last change: a page that
@@ -123,14 +126,14 @@ def _passages_key(course, key_ideas: list[dict]) -> str:
 
 
 def practice_tests(roleplays: list[dict], questions: list[dict]) -> dict:
-	"""The role-plays' tasks and rubrics, and the check's questions without their answers: the brief
-	is a message in the learner's own session, which they can read before they take the check."""
+	"""The role-plays' tasks and criteria, and the check's questions, without any model answer: the
+	brief is a message in the learner's own session, which they can read before they take the check."""
 	tests: dict = {}
 	if roleplays:
 		tests["role_plays"] = [
 			{
 				"task": content.get("learner_task"),
-				"graded_on": [f"{c.get('criterion')}: {c.get('good')}" for c in content.get("rubric") or []],
+				"graded_on": [c.get("criterion") for c in content.get("rubric") or []],
 			}
 			for content in roleplays
 		]
@@ -164,7 +167,7 @@ OPENING_STALLED_AFTER = 5
 OPENING_SYNC_EVERY = 3
 
 
-def _sync_stalled(session_name: str, started) -> bool:
+def _sync_stalled(session_name: str, started: datetime.datetime | str) -> bool:
 	"""Sync a session whose opening has run past the usual few seconds; whether it synced now."""
 	if time_diff_in_seconds(now_datetime(), started) < OPENING_STALLED_AFTER:
 		return False
@@ -178,19 +181,6 @@ def _sync_stalled(session_name: str, started) -> bool:
 
 
 ROLEPLAY_EXCHANGES = 4
-
-
-# Added by the server to the learner's last reply, so the character knows to close. The chat
-# and the grader never see it. Kept in step with SYSTEM_NOTE in useFlowChat.ts.
-SYSTEM_NOTE = "\n\n[SYSTEM NOTE] "
-ALL_COVERED_NOTE = (
-	"The learner has covered every point. Answer with a short closing line in character, and ask "
-	"no new question."
-)
-LAST_REPLY_NOTE = (
-	"That was the learner's last reply. Answer it with a short closing line in character, "
-	"and ask no new question."
-)
 
 
 def roleplay_reply(session: str, message: str) -> dict:
@@ -240,8 +230,6 @@ KEEP_GOING_NOTE = (
 
 def lesson_reply(session: str, message: str) -> dict:
 	"""Send the learner's reply in a lesson, with what they saw of a reply that was shortened."""
-	from lms.lms.ai.tools import free_turn_moment
-
 	if not learner.for_session(session, frappe.session.user):
 		frappe.throw(_("This conversation is not one of your lessons."), frappe.PermissionError)
 	free_turn_moment(session)
@@ -255,19 +243,37 @@ def checked_turn(session: str) -> dict:
 	lesson turn stopped with nothing for the learner to answer."""
 	if frappe.db.get_value("Flow Session", session, "owner") != frappe.session.user:
 		frappe.throw(_("This conversation is not yours."), frappe.PermissionError)
-	shown = one_question.check_turn(session)
+	shown = one_question.check_turn(session, teaching=_may_be_nudged(session))
 	return {"shown": shown, "stalled": _stalled(session, shown)}
+
+
+def _may_be_nudged(session: str) -> bool:
+	"""A lesson turn that, left with nothing to answer, the page asks the tutor to carry on from.
+	A turn answering that nudge is not nudged again, so it keeps its question."""
+	if not _still_teaching(session):
+		return False
+	last = frappe.get_all(
+		"Flow Session Message",
+		filters={"parent": session, "role": "user"},
+		pluck="content",
+		order_by="idx desc",
+		limit=1,
+	)
+	return not (last and (last[0] or "").startswith(KEEP_GOING))
+
+
+def _still_teaching(session: str) -> bool:
+	"""A lesson with ideas still to teach. A finished lesson is over, unless it is being gone
+	through again with ideas still to teach."""
+	conversation = learner.for_session(session, kind="lumi")
+	if not conversation:
+		return False
+	return not (conversation.status == "Graded" and not ideas.unconfirmed(conversation.evidence))
 
 
 def _stalled(session: str, shown: dict[str, str]) -> bool:
 	"""Whether the latest turn of a lesson still being taught left the learner nothing to answer."""
-	from lms.lms.ai import ideas
-
-	conversation = learner.for_session(session, kind="lumi")
-	if not conversation:
-		return False
-	# A finished lesson is over, unless it is being gone through again with ideas still to teach.
-	if conversation.status == "Graded" and not ideas.unconfirmed(conversation.evidence):
+	if not _still_teaching(session):
 		return False
 	rows = frappe.get_all(
 		"Flow Session Message",
@@ -282,8 +288,6 @@ def turn_stalled(rows: list[dict], shown: dict[str, str]) -> bool:
 	"""A turn that asked nothing and showed no exercise, from the session's messages in order and
 	what the one-question check made of its replies. A turn answering a keep-going nudge counts
 	as settled, so the page never loops."""
-	from lms.lms.ai.tools import exercise_shown
-
 	last_user = max((i for i, row in enumerate(rows) if row["role"] == "user"), default=-1)
 	if last_user < 0 or (rows[last_user]["content"] or "").startswith(KEEP_GOING):
 		return False
@@ -403,7 +407,8 @@ def roleplay_reply_cap(content: dict) -> int:
 
 
 def roleplay_brief(content: dict, learner_situations: list[str] | None = None) -> str:
-	# Setting and task are written to the learner ("you are the member of staff"), so they go
+	# The learner's session stores this message, so it names each point's criterion, never its
+	# model answer. Setting and task are written to the learner ("you are the member of staff"), so they go
 	# under the learner's name: a character handed them as its own plays the learner instead.
 	return "BRIEF\n" + json.dumps(
 		{
@@ -424,7 +429,7 @@ def roleplay_brief(content: dict, learner_situations: list[str] | None = None) -
 			"learner_replies": roleplay_exchanges(content),
 			"most_replies": roleplay_reply_cap(content),
 			"what_counts": [
-				{"point": i, "criterion": row.get("criterion"), "good": row.get("good")}
+				{"point": i, "criterion": row.get("criterion")}
 				for i, row in enumerate(content.get("rubric") or [])
 			],
 		}
