@@ -1,11 +1,11 @@
-import { onScopeDispose, reactive, watch, type Ref } from 'vue'
+import { onScopeDispose } from 'vue'
 import {
 	onBeforeRouteLeave,
 	onBeforeRouteUpdate,
 	type RouteLocationNormalized,
 	type Router,
 } from 'vue-router'
-import { createDialog } from '@/utils/dialogs'
+import { dialog } from 'frappe-ui'
 import { MODAL_FORM_ROUTES } from '@/components/CommandPalette/paletteTypes'
 
 // Confirm before a navigation discards an unsaved settings form.
@@ -76,65 +76,6 @@ export function installDirtyGuard(
 	}
 }
 
-// Keys that move on their own (new `modified`/`__last_sync_on` on every
-// reload, whether or not anything visible changed); comparing them fires a false prompt.
-const VOLATILE = new Set([
-	'creation',
-	'docstatus',
-	'idx',
-	'modified',
-	'modified_by',
-	'owner',
-])
-
-const isVolatile = (key: string) => key.startsWith('__') || VOLATILE.has(key)
-
-// Key order is not meaning: sort, and drop volatile keys, before comparing.
-const stable = (value: unknown): unknown => {
-	if (Array.isArray(value)) return value.map(stable)
-	if (value && typeof value === 'object') {
-		const out: Record<string, unknown> = {}
-		for (const key of Object.keys(value as object).sort()) {
-			if (isVolatile(key)) continue
-			out[key] = stable((value as Record<string, unknown>)[key])
-		}
-		return out
-	}
-	return value
-}
-
-const serialize = (value: unknown) => JSON.stringify(stable(value))
-
-// Guard a detail form against the state it loaded with. Re-baseline only
-// when a replaced doc was still clean; a dirty prev keeps its baseline.
-export function useDirtyDoc(doc: Ref<any>) {
-	let pristine: string | null = null
-	const snapshot = () => {
-		if (pristine === null && doc.value) pristine = serialize(doc.value)
-		return pristine
-	}
-	watch(
-		doc,
-		(next, prev) => {
-			if (!next) return
-			// A prev already dirty keeps its baseline; it's a real edit, not a reload.
-			if (pristine === null || (prev && serialize(prev) === pristine)) {
-				pristine = serialize(next)
-			}
-		},
-		{ immediate: true }
-	)
-	useDirtyGuard(() => !!doc.value && serialize(doc.value) !== snapshot())
-
-	// A save is the new baseline; re-snapshot, don't latch a flag (a form stays
-	// open after save and must be guarded again).
-	return {
-		markSaved: () => {
-			pristine = doc.value ? serialize(doc.value) : null
-		},
-	}
-}
-
 export interface UnsavedChangesSource {
 	isDirty: () => boolean
 	isSaving: () => boolean
@@ -149,10 +90,6 @@ export interface DiscardableChanges extends UnsavedChangesSource {
 	discard: () => void
 }
 
-interface DialogContext {
-	close: () => void
-}
-
 /**
  * Asks whether to save (when the form can), discard or keep unsaved edits.
  * Resolves true to leave, false to stay; dismissing the dialog stays.
@@ -164,45 +101,28 @@ export function confirmLeave(
 	return new Promise((resolve) => {
 		const saveAction = save && {
 			label: __('Save and leave'),
-			variant: 'solid',
-			onClick: async ({ close }: DialogContext) => {
-				resolve(await save())
-				close()
-			},
+			variant: 'solid' as const,
+			onClick: async () => resolve(await save()),
 		}
-		const dialog = reactive({
+		dialog.confirm({
 			title: __('Discard unsaved changes?'),
 			message: __('You have unsaved changes. Leaving now discards them.'),
 			size: 'sm',
-			show: false,
 			actions: [
 				...(saveAction ? [saveAction] : []),
 				{
 					label: __('Discard'),
 					theme: 'red',
 					variant: 'subtle',
-					onClick: ({ close }: DialogContext) => {
+					onClick: () => {
 						onDiscard?.()
 						resolve(true)
-						close()
 					},
 				},
-				{
-					label: __('Stay'),
-					onClick: ({ close }: DialogContext) => close(),
-				},
+				{ label: __('Stay'), onClick: () => resolve(false) },
 			],
+			onCancel: () => resolve(false),
 		})
-		// createDialog keeps this same proxy, so Escape and the backdrop are seen here.
-		const stop = watch(
-			() => dialog.show,
-			(open) => {
-				if (open) return
-				stop()
-				resolve(false)
-			}
-		)
-		createDialog(dialog)
 	})
 }
 

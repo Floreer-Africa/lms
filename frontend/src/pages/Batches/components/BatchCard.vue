@@ -1,5 +1,8 @@
 <template>
 	<article
+		v-prefetch="
+			to?.name === 'BatchDetail' ? batchDetailsQuery(batch.name) : null
+		"
 		class="relative isolate flex h-full flex-col gap-1.5 rounded-6 border border-outline-gray-2 bg-surface-base p-4 transition hover:border-outline-gray-3 hover:shadow-sm"
 	>
 		<!-- Without a category, the title moves up and the instructors sit beside it. -->
@@ -133,6 +136,8 @@ import { Badge, Tooltip } from 'frappe-ui'
 import { formatTime, getFormattedDateRange } from '@/utils'
 import { formatTimezone, nextOccurrence } from '@/utils/timezone'
 import CardLink from '@/components/CardLink.vue'
+import { batchDetailsQuery } from '@/data/queries/batches'
+import { vPrefetch } from '@/directives/prefetch'
 import CardInstructors from '@/components/CardInstructors.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import { enrollmentClosesLabel } from '@/utils/batchEnrollment'
@@ -147,6 +152,9 @@ const props = defineProps({
 		default: null,
 	},
 })
+
+/** At most this many seats left is worth showing on the card. */
+const FEW_SEATS = 5
 
 const closesLabel = computed(() =>
 	enrollmentClosesLabel(props.batch.enrollment_closes_on)
@@ -168,6 +176,7 @@ const status = computed(() => {
 	if (is_enrolled) return { theme: 'green', label: __('Enrolled') }
 	if (!seat_count) return null
 	if (seats_left <= 0) return { theme: 'red', label: __('Sold out') }
+	if (seats_left > FEW_SEATS) return null
 	return {
 		theme: 'amber',
 		label:

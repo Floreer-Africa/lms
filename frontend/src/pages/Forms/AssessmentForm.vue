@@ -29,7 +29,7 @@
 			<HeaderButton
 				:label="__('Add')"
 				variant="solid"
-				:loading="assessmentResource.loading"
+				:loading="inserting"
 				@click="submit"
 			/>
 		</template>
@@ -37,20 +37,19 @@
 </template>
 
 <script setup>
-import { computed, inject, ref } from 'vue'
-import {
-	FormControl,
-	createResource,
-	getCachedResource,
-	toast,
-} from 'frappe-ui'
+import { computed, ref } from 'vue'
+import { FormControl, toast } from 'frappe-ui'
+import { useFrappePostCall, useFrappeCache, useFrappeMutation } from '@/data'
 import { useRoute, useRouter } from 'vue-router'
 import Link from '@/components/Controls/Link.vue'
 import FormShell from '@/components/FormShell.vue'
 import HeaderButton from '@/components/HeaderButton.vue'
-import { batchRouteLocation } from '@/composables/useBatchForms'
+import {
+	batchRouteLocation,
+	useBatchDetails,
+} from '@/composables/useBatchForms'
 import { useFormRoute } from '@/composables/useFormRoute'
-import { submitResource } from '@/utils/resource'
+import { RUNS_PAUSED } from '@/pages/ProgrammingExercises/exerciseRunFlow'
 
 const props = defineProps({
 	batchName: {
@@ -59,9 +58,10 @@ const props = defineProps({
 	},
 })
 
-const user = inject('$user')
+const batch = useBatchDetails(() => props.batchName)
 const route = useRoute()
 const router = useRouter()
+const cache = useFrappeCache()
 const readOnlyMode = window.read_only_mode
 
 const assessmentType = ref(null)
@@ -78,7 +78,7 @@ const { close, saveAndReplace } = useFormRoute(
 // LMS Assessment is.
 const refusal = computed(() => {
 	if (readOnlyMode) return __('This site is in read-only mode.')
-	if (!user.data?.is_moderator && !user.data?.is_instructor) {
+	if (batch.data && !batch.data.can_manage_assessments) {
 		return __('You do not have permission to add assessments to this batch.')
 	}
 	return ''
@@ -87,29 +87,24 @@ const refusal = computed(() => {
 const assessmentTypes = computed(() => [
 	{ label: __('Quiz'), value: 'LMS Quiz' },
 	{ label: __('Assignment'), value: 'LMS Assignment' },
-	{ label: __('Programming Exercise'), value: 'LMS Programming Exercise' },
+	...(RUNS_PAUSED
+		? []
+		: [
+				{
+					label: __('Programming Exercise'),
+					value: 'LMS Programming Exercise',
+				},
+		  ]),
 ])
 
-const assessmentResource = createResource({
-	url: 'frappe.client.insert',
-	makeParams() {
-		return {
-			doc: {
-				doctype: 'LMS Assessment',
-				parent: props.batchName,
-				parenttype: 'LMS Batch',
-				parentfield: 'assessment',
-				assessment_type: assessmentType.value,
-				assessment_name: assessment.value,
-			},
-		}
-	},
-})
+const { call: insert, loading: inserting } = useFrappePostCall(
+	'lms.lms.batches.assessments.add_batch_assessments'
+)
 
-// The list this page inserted into lives on the tab behind it. Null on a deep
+// The list this page inserted into lives on the tab behind it. Absent on a deep
 // link, where that tab was never mounted — correct, since it fetches on mount.
 const reloadAssessments = () => {
-	getCachedResource(['batchAssessments', props.batchName])?.reload()
+	cache.invalidate(['lms.lms.batches.assessments.get_assessments'])
 }
 
 // Creating the underlying quiz or assignment is a different page, so leave the
@@ -133,11 +128,20 @@ const createAssessment = () => {
 	}
 }
 
+const insertMutation = useFrappeMutation({ run: insert })
+
 const submit = () => {
-	if (refusal.value || assessmentResource.loading) return
-	submitResource(
-		assessmentResource,
-		{},
+	if (refusal.value || inserting.value) return
+	insertMutation.run(
+		{
+			batch: props.batchName,
+			assessments: [
+				{
+					assessment_type: assessmentType.value,
+					assessment_name: assessment.value,
+				},
+			],
+		},
 		{
 			onSuccess() {
 				reloadAssessments()

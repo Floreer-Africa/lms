@@ -109,17 +109,22 @@
 						<div class="flex flex-col gap-3">
 							<div class="flex items-center gap-2">
 								<div class="flex flex-1 gap-1" aria-hidden="true">
+									<!-- Filled from the left by how many are done, whichever they are. -->
 									<span
-										v-for="(done, index) in profileSteps"
+										v-for="index in profileSteps.length"
 										:key="index"
 										class="h-1 flex-1 rounded-full"
-										:class="done ? 'bg-surface-gray-7' : 'bg-surface-gray-3'"
+										:class="
+											index <= profileStepsDone
+												? 'bg-surface-gray-7'
+												: 'bg-surface-gray-3'
+										"
 									/>
 								</div>
 								<span class="text-p-xs text-ink-gray-6">
 									{{
 										__('{0} of {1}').format(
-											profileSteps.filter(Boolean).length,
+											profileStepsDone,
 											profileSteps.length
 										)
 									}}
@@ -167,9 +172,21 @@
 				:active="false"
 				:onClick="toggleHelp"
 			/>
+			<SidebarItem
+				v-if="canSendFeedback"
+				:label="__('Feedback')"
+				icon="lucide-message-square"
+				:active="false"
+				:onClick="() => (showFeedbackModal = true)"
+			/>
 			<SidebarCollapseButton class="mt-1" />
 		</div>
 		<HelpPanel v-if="seesHelp && helpOpen" />
+		<TrialFeedbackModal
+			v-if="showFeedbackModal"
+			v-model="showFeedbackModal"
+			:content="trialFeedbackContent()"
+		/>
 	</Sidebar>
 	<CommandPalette v-model="settingsStore.isCommandPaletteOpen" />
 </template>
@@ -187,7 +204,6 @@ import { useSidebar } from '@/stores/sidebar'
 import { useSettings } from '@/stores/settings'
 import {
 	Button,
-	call,
 	Dropdown,
 	ScrollArea,
 	Sidebar,
@@ -199,27 +215,28 @@ import {
 import { buildSidebarRows } from '@/utils/sidebarRows'
 import LMSLogo from '@/components/Icons/LMSLogo.vue'
 import { useRouter } from 'vue-router'
-import { ref, onMounted, inject, watch, onUnmounted, computed } from 'vue'
+import { ref, onMounted, watch, onUnmounted, computed } from 'vue'
 import { TrialBanner } from '@framework/ui/components/TrialBanner/index'
 import { useTelemetry } from '@framework/ui/telemetry/index'
 import UserDropdown from '@/components/Sidebar/UserDropdown.vue'
 import TrialCard from '@/components/Sidebar/TrialCard.vue'
+import TrialFeedbackModal from '@/components/Modals/TrialFeedbackModal.vue'
+import { useCanSendTrialFeedback } from '@/composables/useTrialCard'
+import { trialFeedbackContent } from '@/utils/trialFeedback'
 import { isV1CloudAdmin } from '@/composables/cloudSettings'
 import SidebarLink from '@/components/Sidebar/SidebarLink.vue'
 import SidebarCollapseButton from '@/components/Sidebar/SidebarCollapseButton.vue'
 import CommandPalette from '@/components/CommandPalette/CommandPalette.vue'
-import {
-	loadUnreadCount,
-	unreadCount,
-	unreadNotifications,
-} from '@/stores/notifications'
+import { loadUnreadCount, unreadCount } from '@/stores/notifications'
+import { useFrappe, useRealtimeEvent } from '@/data'
 
 const { userResource } = usersStore()
+const { call } = useFrappe()
 let sidebarStore = useSidebar()
-const socket = inject('$socket')
 const sidebarLinks = ref(null)
 const { capture } = useTelemetry()
-const isInstructor = ref(false)
+const canSendFeedback = useCanSendTrialFeedback()
+const showFeedbackModal = ref(false)
 const { sidebarSettings, programs, loadSidebarSettings } = useSettings()
 const settingsStore = useSettings()
 // Help is for whoever runs the site: system managers and moderators.
@@ -243,10 +260,8 @@ onMounted(() => {
 	addKeyboardShortcut()
 	updateSidebarLinks()
 	loadUnreadCount()
-	socket.on('publish_lms_notifications', () => {
-		unreadNotifications.reload()
-	})
 })
+useRealtimeEvent('notification', loadUnreadCount)
 
 // The count lives in stores/notifications now, so the badge follows it rather
 // than being written from the resource's onSuccess.
@@ -258,6 +273,7 @@ const sidebarRows = computed(() =>
 
 const onKeyboardShortcut = (e) => {
 	if (
+		isLoggedIn.value &&
 		e.key === 'k' &&
 		(e.ctrlKey || e.metaKey) &&
 		!e.repeat &&
@@ -292,10 +308,9 @@ const setCollapsed = (collapsed) => {
 }
 
 watch(userResource, async () => {
-	await userResource.promise
+	await userResource.whenLoaded()
 	if (userResource.data) {
-		isInstructor.value = userResource.data.is_instructor
-		await programs.reload()
+		await settingsStore.loadPrograms()
 	}
 	updateSidebarLinks()
 })
@@ -317,7 +332,7 @@ const updateSidebarLinks = () => {
 }
 
 const isStudent = computed(() => {
-	return userResource.data?.is_student
+	return Boolean(userResource.data) && !userResource.data.can_review_assessments
 })
 
 const { isLoggedIn } = storeToRefs(sessionStore())
@@ -360,7 +375,7 @@ const closeProfileNudge = () => {
 }
 const hideProfileNudgeForGood = () => {
 	closedForLogin.value = true
-	call('lms.lms.api.hide_profile_nudge').then(() => {
+	call.post('lms.lms.users.session.hide_profile_nudge').then(() => {
 		if (userResource.data) userResource.data.hide_profile_nudge = 1
 	})
 }
@@ -370,6 +385,9 @@ const profileSteps = computed(() => [
 	Boolean(userResource.data?.headline),
 	Boolean(userResource.data?.bio),
 ])
+const profileStepsDone = computed(
+	() => profileSteps.value.filter(Boolean).length
+)
 
 const profileIsComplete = computed(() => {
 	return (
@@ -380,7 +398,6 @@ const profileIsComplete = computed(() => {
 })
 
 onUnmounted(() => {
-	socket.off('publish_lms_notifications')
 	window.removeEventListener('keydown', onKeyboardShortcut)
 })
 </script>

@@ -45,6 +45,8 @@ export interface LMSCourse {
 	enable_certification?: 0 | 1
 	/**	Evaluation : Check	*/
 	evaluation?: 0 | 1
+	/**	Maximum Evaluations : Int	*/
+	max_evaluations?: number
 	/**	Related Courses : Table - Related Courses	*/
 	related_courses?: RelatedCourses[]
 	/**	Status : Select	*/
@@ -73,8 +75,6 @@ export interface LMSCourse {
 	rating?: string
 	/**	Paid Certificate : Check	*/
 	paid_certificate?: 0 | 1
-	/**	Evaluator : Link - Course Evaluator	*/
-	evaluator?: string
 	/**	Color : Select	*/
 	card_gradient?:
 		| 'Red'

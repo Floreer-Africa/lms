@@ -19,8 +19,11 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Button, call, createResource, toast } from 'frappe-ui'
+import { Button, toast } from 'frappe-ui'
+import { useFrappe, useFrappeGetCall } from '@/data'
+import type { SWRResponse } from '@/data'
 import PickerDialog from '@/components/InlineEdit/PickerDialog.vue'
+import { RUNS_PAUSED } from '@/pages/ProgrammingExercises/exerciseRunFlow'
 import type { PickerItem } from '@/components/InlineEdit/PickerDialog.vue'
 import {
 	assessmentKey,
@@ -42,27 +45,36 @@ const props = defineProps<{
 const emit = defineEmits<{ added: []; picked: [rows: BatchAssessment[]] }>()
 
 const types = assessmentTypes()
-const doctypes = Object.keys(types) as AssessmentDoctype[]
+// A paused exercise cannot be added. The list of a batch still shows the ones it has.
+const doctypes = (Object.keys(types) as AssessmentDoctype[]).filter(
+	(doctype) => !(RUNS_PAUSED && doctype === 'LMS Programming Exercise')
+)
 const typeLabels = doctypes.map((doctype) => types[doctype].label)
 const open = ref<boolean>(false)
+// The choices load on the first open and refresh on every open after.
+const picking = ref<boolean>(false)
+const { call } = useFrappe()
 
 const choices = Object.fromEntries(
 	doctypes.map((doctype) => [
 		doctype,
-		createResource({
-			url: 'frappe.client.get_list',
-			params: {
+		useFrappeGetCall<{ message: AssessmentRow[] }>(
+			() => (picking.value ? 'frappe.client.get_list' : null),
+			{
 				doctype,
 				fields: ['name', 'title', ...types[doctype].fields],
 				order_by: 'modified desc',
 				limit_page_length: 500,
 			},
-		}),
+			undefined,
+			undefined,
+			'POST'
+		),
 	])
-) as Record<
-	AssessmentDoctype,
-	{ data: AssessmentRow[] | null; reload: () => void }
->
+) as Record<AssessmentDoctype, SWRResponse<{ message: AssessmentRow[] }>>
+
+const rowsOf = (doctype: AssessmentDoctype): AssessmentRow[] =>
+	choices[doctype].data.value?.message ?? []
 
 const toItem = (
 	doctype: AssessmentDoctype,
@@ -78,7 +90,7 @@ const toItem = (
 
 const items = computed<PickerItem[]>(() =>
 	doctypes.flatMap((doctype) =>
-		(choices[doctype].data || [])
+		rowsOf(doctype)
 			.map((row) => toItem(doctype, row))
 			.filter((item) => !props.added.includes(item.value))
 	)
@@ -86,12 +98,13 @@ const items = computed<PickerItem[]>(() =>
 
 function openPicker(): void {
 	open.value = true
-	doctypes.forEach((doctype) => choices[doctype].reload())
+	if (!picking.value) picking.value = true
+	else doctypes.forEach((doctype) => choices[doctype].mutate())
 }
 
 function insertAssessment(key: string) {
 	const [doctype, name] = key.split('::')
-	return call('frappe.client.insert', {
+	return call.post('frappe.client.insert', {
 		doc: {
 			doctype: 'LMS Assessment',
 			parent: props.batchName,
@@ -105,7 +118,7 @@ function insertAssessment(key: string) {
 
 function pickedRow(key: string): BatchAssessment {
 	const [doctype, name] = key.split('::') as [AssessmentDoctype, string]
-	const row = choices[doctype].data?.find((choice) => choice.name === name)
+	const row = rowsOf(doctype).find((choice) => choice.name === name)
 	return {
 		name: key,
 		assessment_type: doctype,

@@ -52,7 +52,7 @@
 						class="lucide-video size-8 text-ink-gray-4"
 						aria-hidden="true"
 					/>
-					<FileUploader
+					<ChunkedFileUploader
 						:fileTypes="PLAYABLE_VIDEO_TYPES"
 						:private="false"
 						:validateFile="validatePlayableVideo"
@@ -72,7 +72,7 @@
 								{{ uploading ? `${progress}%` : __('Upload video') }}
 							</Button>
 						</template>
-					</FileUploader>
+					</ChunkedFileUploader>
 				</div>
 				<Button
 					v-if="modelValue"
@@ -117,14 +117,8 @@
 </template>
 
 <script setup lang="ts">
-import {
-	Button,
-	FileUploader,
-	FormControl,
-	Tooltip,
-	UploadError,
-	toast,
-} from 'frappe-ui'
+import { Button, FormControl, Tooltip, toast } from 'frappe-ui'
+import ChunkedFileUploader from '@/components/Controls/ChunkedFileUploader.vue'
 import {
 	InputDescription,
 	InputError,
@@ -134,6 +128,7 @@ import {
 import { computed, ref, watch } from 'vue'
 import { getVideoPreview, getYouTubeId } from '@/utils/video'
 import { safeUrl } from '@/utils/safeUrl'
+import { uploadErrorMessage } from '@/utils/uploadErrorMessage'
 
 // Only formats browsers can actually play. Reject the rest at upload time so a
 // course never ends up with an unplayable preview (e.g. .MOV/H.265).
@@ -178,13 +173,6 @@ async function validatePlayableVideo(file: File): Promise<string | void> {
 			"This video's codec can't be played in browsers (e.g. HEVC/H.265). Please upload an H.264 MP4 or a WebM."
 		)
 	}
-}
-
-function uploadErrorMessage(error: unknown): string {
-	if (typeof error === 'string') return error
-	if (error instanceof UploadError) return error.messages[0] || error.message
-	if (error instanceof Error) return error.message || __('Upload failed')
-	return __('Upload failed')
 }
 
 function onUploadFailure(error: unknown) {

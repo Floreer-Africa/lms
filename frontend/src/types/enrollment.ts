@@ -73,17 +73,20 @@ export interface PaymentOverride {
 	address: AddressChoice | null
 }
 
-/** One row of search_users_to_enroll. */
+/** One row of search_users_to_enroll, named by username. Only Moderators get `email`. */
 export interface StudentOption {
 	value: string
 	label: string
 	description: string
+	email?: string
 	image: string | null
 }
 
 export interface StudentRow {
 	member: string
+	email?: string
 	name: string
+	username: string
 	image: string | null
 	payment: string
 	billing: string
@@ -98,12 +101,15 @@ export type PaymentChoice =
 
 export interface BulkEnrollError {
 	member: string
+	member_name: string
 	error: string
 }
 
 export interface BulkEnrollResult {
 	added: string[]
 	upgraded: string[]
+	/** Emails a non-Moderator gave: those with an enrollable account are enrolled. */
+	emails: string[]
 	errors: BulkEnrollError[]
 }
 

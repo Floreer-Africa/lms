@@ -6,24 +6,26 @@ needs a Flow Model, and a site has none until an admin adds a provider key.
 
 import frappe
 from frappe import _
+from frappe.model.document import Document
 from frappe.permissions import add_permission, update_permission_property
 
-LEARNER_ROLE = "LMS Student"
+from lms.lms.ai import prompts, tools
+from lms.lms.roles import MODERATOR_ROLES, Member, Role
+
+LEARNER_ROLE = Role.STUDENT
 # Anyone who builds courses drafts them with AI; Learning checks each course is theirs.
-BUILDER_ROLE = "Course Creator"
-from lms.lms.permissions import (
-	LEARNING_ADMIN_ROLES as ADMIN_ROLES,  # noqa: E402 - one definition of who runs Learning
-)
-from lms.lms.permissions import is_learning_admin  # noqa: E402
+BUILDER_ROLE = Role.INSTRUCTOR
 
 # Flow names an app's agents `<app>/<title>`; sessions open them by that name.
-PLAN_DRAFTER = "lms/Learning Plan Drafter"
-QUERIES = "lms/Learning Queries"
+# Learners and authors never share an agent: Flow grants tools per agent, so a learner's agent
+# must hold no save tool of an author's, and the grader is never the character it scores.
+TUTOR = "lms/Learning Tutor"
 ROLE_PLAY = "lms/Learning Role-play"
 GRADER = "lms/Learning Grader"
-TUTOR = "lms/Learning Tutor"
-OUTCOME_WRITER = "lms/Learning Outcome Writer"
-MATERIAL_FINDER = "lms/Learning Material Finder"
+# Every step of building a course, each with its skill (course_builder.py).
+COURSE_BUILDER = "lms/Learning Course Builder"
+# Drafted plans before the Course Builder; switched off by the disable_course_author_agents patch.
+OLD_PLAN_DRAFTER = "lms/Learning Plan Drafter"
 
 
 def _title(agent: str) -> str:
@@ -59,7 +61,7 @@ def chat_model() -> str:
 
 def _not_connected() -> str:
 	"""Names a place in Learning: Flow's own screens are in the desk, which few people here open."""
-	if is_learning_admin():
+	if Member().is_moderator:
 		return _("AI is not connected yet. Open Home and connect an AI provider.")
 	return _("AI is not connected yet. Ask your admin to connect an AI provider.")
 
@@ -79,35 +81,9 @@ def ensure_agents() -> None:
 	"""Create or refresh Learning's Flow agents, then limit each to the roles that may use it."""
 	from frappe.flow.lib.agent import Agent
 
-	from lms.lms.ai import prompts, tools
-
 	# A new agent starts on the tutor's model, which an admin picked for tool use, when there is one.
 	model = frappe.db.get_value("Flow Agent", TUTOR, "model") or chat_model()
 	definitions = [
-		(
-			Agent(
-				name=_title(PLAN_DRAFTER),
-				model=model,
-				description="Drafts a course's lessons from its goal and material.",
-				instructions=prompts.PLAN_DRAFTER,
-				tools=[tools.search_goal_sources, tools.save_goal_plan],
-				max_iterations=30,
-				auto_approve=True,
-			),
-			(BUILDER_ROLE, *ADMIN_ROLES),
-		),
-		(
-			Agent(
-				name=_title(QUERIES),
-				model=model,
-				description="Answers a learner's questions from their course's material.",
-				instructions=prompts.QUERIES,
-				tools=[tools.search_my_goal_sources],
-				max_iterations=12,
-				auto_approve=True,
-			),
-			(LEARNER_ROLE, *ADMIN_ROLES),
-		),
 		(
 			Agent(
 				name=_title(TUTOR),
@@ -121,12 +97,13 @@ def ensure_agents() -> None:
 					tools.remember_situation,
 					tools.judge_reply,
 					tools.confirm_idea,
+					tools.my_key_was_wrong,
 					tools.finish_teaching,
 				],
 				max_iterations=12,
 				auto_approve=True,
 			),
-			(LEARNER_ROLE, *ADMIN_ROLES),
+			(LEARNER_ROLE, *MODERATOR_ROLES),
 		),
 		(
 			Agent(
@@ -138,7 +115,7 @@ def ensure_agents() -> None:
 				max_iterations=4,
 				auto_approve=True,
 			),
-			(LEARNER_ROLE, *ADMIN_ROLES),
+			(LEARNER_ROLE, *MODERATOR_ROLES),
 		),
 		(
 			Agent(
@@ -154,40 +131,36 @@ def ensure_agents() -> None:
 		),
 		(
 			Agent(
-				name=_title(OUTCOME_WRITER),
-				model=model,
-				description="Suggests what a course's learners should be able to do, from its material.",
-				instructions=prompts.OUTCOME_WRITER,
-				tools=[tools.save_suggested_outcome],
-				max_iterations=4,
+				name=_title(COURSE_BUILDER),
+				# Made on the model an admin chose for drafting plans, the step that needs the most.
+				model=frappe.db.get_value("Flow Agent", OLD_PLAN_DRAFTER, "model") or model,
+				description="Builds a course with its author: the plan, goals, key ideas, questions and material.",
+				instructions=prompts.COURSE_BUILDER,
+				tools=[
+					tools.search_goal_sources,
+					tools.save_goal_plan,
+					tools.save_suggested_outcome,
+					tools.offer_key_ideas,
+					tools.save_check_questions,
+					tools.offer_material,
+				],
+				max_iterations=30,
 				auto_approve=True,
 			),
-			(BUILDER_ROLE, *ADMIN_ROLES),
-		),
-		(
-			Agent(
-				name=_title(MATERIAL_FINDER),
-				model=model,
-				description="Finds web pages to teach a course from, for its author to pick.",
-				instructions=prompts.MATERIAL_FINDER,
-				tools=[tools.offer_material],
-				max_iterations=6,
-				auto_approve=True,
-			),
-			(BUILDER_ROLE, *ADMIN_ROLES),
+			(BUILDER_ROLE, *MODERATOR_ROLES),
 		),
 	]
 	for agent, roles in definitions:
 		agent.sync()
 		doc = frappe.get_doc("Flow Agent", agent.name)
 		doc.set("roles", [{"role": role} for role in roles])
-		if agent.name == MATERIAL_FINDER:
+		if agent.name == COURSE_BUILDER:
 			_allow_web_search(doc)
 		# nosemgrep: lms-unjustified-ignore-permissions - agents are set up by the system at migrate and on first use
 		doc.save(ignore_permissions=True)
 
 
-def _allow_web_search(doc) -> None:
+def _allow_web_search(doc: Document) -> None:
 	"""Flow's own web search runs on the Flow server, so it is attached by name, not as an app tool.
 	The agent's sync resets its tools, so this runs after every sync."""
 	from frappe.flow.tools.builtins import builtin_name
@@ -207,7 +180,7 @@ LEARNER_REVOKED = {
 	"Flow Model": ("read",),
 }
 # Authors draft and revise courses in sessions of their own.
-AUTHOR_ROLES = (BUILDER_ROLE, "Moderator")
+AUTHOR_ROLES = (BUILDER_ROLE, Role.MODERATOR)
 AUTHOR_RIGHTS = {
 	"Flow Session": ("read", "write", "create"),
 	"Flow Run": ("read",),
@@ -218,8 +191,8 @@ OWNED = ("Flow Session", "Flow Run")
 
 
 def ensure_learner_access() -> None:
-	"""Without desk access, let authors hold Flow sessions of their own, and learners read the
-	sessions Learning opens for them."""
+	"""Let authors hold Flow sessions of their own, and learners, who have no desk access, read
+	the sessions Learning opens for them."""
 	if not frappe.db.exists("DocType", "Flow Session"):
 		return  # a framework without Flow has nothing to open up; Learning still installs
 	_grant(LEARNER_ROLE, LEARNER_RIGHTS)

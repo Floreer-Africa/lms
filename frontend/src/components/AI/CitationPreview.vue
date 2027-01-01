@@ -3,7 +3,7 @@
 		<div
 			v-if="card"
 			role="tooltip"
-			class="pointer-events-none fixed z-50 w-80 max-w-[calc(100vw-2rem)] rounded-7 border border-outline-gray-2 bg-surface-base p-3 shadow-lg"
+			class="pointer-events-none fixed z-[110] w-80 max-w-[calc(100vw-2rem)] rounded-7 border border-outline-gray-2 bg-surface-base p-3 shadow-lg"
 			:style="{ top: `${card.top}px`, left: `${card.left}px` }"
 		>
 			<div class="mb-1 flex items-center gap-1.5 text-p-xs text-ink-gray-6">
@@ -22,7 +22,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { call } from 'frappe-ui'
+import { useFrappe } from '@/data'
 
 // Shows the cited passage when someone hovers or focuses a citation link inside `container`.
 const props = defineProps<{ container: HTMLElement | null }>()
@@ -33,6 +33,7 @@ const card = ref<{
 	top: number
 	left: number
 } | null>(null)
+const { call } = useFrappe()
 const cache = new Map<string, string | null>()
 let timer: ReturnType<typeof setTimeout> | null = null
 let current: HTMLAnchorElement | null = null
@@ -61,8 +62,9 @@ const show = (link: HTMLAnchorElement) => {
 		left,
 	}
 	if (cache.has(key)) return
-	call('lms.lms.ai.api.source_excerpt', params)
-		.then((text: string | null) => {
+	call
+		.get<{ message: string | null }>('lms.lms.ai.api.source_excerpt', params)
+		.then(({ message: text }) => {
 			cache.set(
 				key,
 				text ||

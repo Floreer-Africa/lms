@@ -7,13 +7,18 @@ as complete once its block has a result, through the same progress rows as any o
 course counts as passed once every lesson is complete and the course's own rules are met."""
 
 import json
+from functools import cache
+from typing import TYPE_CHECKING, Any
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, getdate, now_datetime
+from frappe.model.document import Document
+from frappe.utils import cint, flt, getdate, now_datetime, time_diff_in_seconds
 
 from lms.lms import telemetry
+from lms.lms.access.lesson import get_locked_lessons
 from lms.lms.ai import (
+	about_learner,
 	characters,
 	conversation,
 	course_plan,
@@ -24,10 +29,23 @@ from lms.lms.ai import (
 	setup,
 	situations,
 )
+from lms.lms.doctype.lms_enrollment.lms_enrollment import update_enrollment
+from lms.lms.doctype.lms_quiz_submission.lms_quiz_submission import delete_attempts
+from lms.lms.lessons.completion import save_progress
+from lms.lms.lessons.progress import get_course_progress
+from lms.lms.utils import acting_as
+
+if TYPE_CHECKING:
+	from lms.lms.ai.learner import Outline
+	from lms.lms.doctype.lms_enrollment.lms_enrollment import LMSEnrollment
+	from lms.lms.doctype.lms_lesson_evidence.lms_lesson_evidence import LMSLessonEvidence
+
 
 EVIDENCE = learner.LESSON_EVIDENCE
 SCORED_KINDS = ("scenario", "roleplay")
 DEFAULT_PASS_MARK = 70
+# The LMS Course fields that decide whether a learner passed.
+PASSING_RULES = ["require_passing_score", "passing_score", "require_acknowledgement", "require_sign_off"]
 # The grader's session is named for the one role-play result it may grade.
 GRADER_TITLE = "Grade {0}"
 
@@ -35,7 +53,7 @@ GRADER_TITLE = "Grade {0}"
 # Enrollment
 
 
-def get_enrollment(course: str, member: str | None = None):
+def get_enrollment(course: str, member: str | None = None) -> "LMSEnrollment":
 	"""The learner's own enrollment in the course."""
 	name = frappe.db.get_value(
 		"LMS Enrollment", {"course": course, "member": member or frappe.session.user}, "name"
@@ -53,7 +71,6 @@ def _lesson(lesson: str) -> tuple[str, str, dict]:
 	kind = learner.lesson_kind(lesson)
 	if not kind:
 		frappe.throw(_("This lesson has no AI part."), title=_("Not an AI Lesson"))
-	from lms.lms.permissions import get_locked_lessons
 
 	# The same lock as any lesson: one opens once the lessons before it are done.
 	if lesson in get_locked_lessons(course):
@@ -84,13 +101,41 @@ def lesson_state(lesson: str) -> dict:
 		"course": refresh_enrollment(enrollment.name),
 	}
 	if kind == "lumi":
+		state["resume_session"] = _conversation_to_resume(evidence, enrollment.member)
 		doc = frappe.get_doc(EVIDENCE, evidence.name) if evidence else frappe._dict(idea_state=None)
 		state["ideas"] = _checklist(doc, learner.lesson_key_ideas(lesson, course))
+		# A finished lesson shows every idea understood, unless a run through it again is open:
+		# one left unfinished a day ago must not show a finished lesson as half known.
+		if _is_done(evidence) and not state["resume_session"]:
+			for idea in state["ideas"]:
+				idea["confirmed"] = True
 		# What Lumi may cite, so the page links each citation to its document.
 		course_doc = frappe.get_doc("LMS Course", course)
 		state["cite_sources"] = course_plan.cites_sources(course_doc)
 		state["documents"] = material.documents(course_doc)
 	return state
+
+
+# A lesson left unfinished opens where it was for this long: a page loaded again, or a break.
+# After that the thread is cold, and the lesson starts again from its start screen.
+RESUME_FOR = 24 * 60 * 60
+
+
+def _conversation_to_resume(evidence: "LMSLessonEvidence | None", member: str) -> str | None:
+	"""The learner's unfinished conversation with Lumi, when they left it a short while ago: a
+	first run, or a finished lesson gone through again with key ideas still to confirm. Its
+	confirmed key ideas are kept as they are confirmed, so opening it again loses nothing."""
+	if not evidence or not evidence.flow_session:
+		return None
+	going_through_again = evidence.status == "Graded" and ideas.unconfirmed(evidence.name)
+	if evidence.status != "Recorded" and not going_through_again:
+		return None
+	last_used = frappe.db.get_value(
+		"Flow Session", {"name": evidence.flow_session, "owner": member}, "modified"
+	)
+	if not last_used or time_diff_in_seconds(now_datetime(), last_used) > RESUME_FOR:
+		return None
+	return evidence.flow_session
 
 
 def learner_view(kind: str, data: dict) -> dict:
@@ -121,19 +166,22 @@ def learner_content(content: str | None) -> str | None:
 	return json.dumps(data, ensure_ascii=False) if hidden else content
 
 
-def _checklist(doc, key_ideas: list[dict]) -> list[dict]:
+def _checklist(doc: "LMSLessonEvidence", key_ideas: list[dict]) -> list[dict]:
+	"""Each key idea with whether it is covered, and its notes and source for the learner to read."""
 	state = ideas.progress(doc)
 	return [
 		{
 			"idea": idea["idea"],
 			"heading": idea["heading"],
+			"body": idea.get("body") or "",
+			"source": idea.get("source") or "",
 			**{k: bool(state.get(idea["idea"], {}).get(k)) for k in ("confirmed", "taught")},
 		}
 		for idea in key_ideas
 	]
 
 
-def _evidence_view(evidence) -> dict:
+def _evidence_view(evidence: "LMSLessonEvidence") -> dict:
 	return {
 		"name": evidence.name,
 		"status": evidence.status,
@@ -182,44 +230,70 @@ def submit_scenario(lesson: str, choice: int) -> dict:
 	return result | {"course": refresh_enrollment(enrollment.name)}
 
 
-def prepare_conversation(lesson: str) -> dict:
-	"""Open the lesson with Lumi or the role-play while the learner reads its start screen."""
+def prepare_conversation(lesson: str, poll: bool = False) -> dict:
+	"""Open the lesson with Lumi or the role-play while the learner reads its start screen. A poll
+	only reads: one that lands after Start took the session must not open another."""
 	course, kind, data = _lesson(lesson)
 	if kind not in ("lumi", "roleplay"):
 		frappe.throw(_("Only a lesson with Lumi or a role-play starts a conversation."))
 	enrollment = get_enrollment(course)
+	if poll:
+		name = openings.waiting(enrollment.name, lesson)
+		return {"opening": conversation.opening(name) if name else None, "taken": not name}
 	opener = _open_tutor if kind == "lumi" else _open_roleplay
 	name = openings.prepared(enrollment.name, lesson, lambda: opener(enrollment, lesson, data))
 	return {"opening": conversation.opening(name)}
 
 
-def start_teaching(lesson: str) -> str:
+def start_teaching(lesson: str, mode: str | None = None) -> str:
 	course, kind, data = _lesson(lesson)
 	_require_kind(kind, "lumi")
 	enrollment = get_enrollment(course)
-	frappe.db.set_value("LMS Enrollment", enrollment.name, "tutor_persona", characters.TUTOR_NAME)
-	session = openings.take(enrollment.name, lesson) or _open_tutor(enrollment, lesson, data).name
-	telemetry.ai_lesson_started(enrollment, "lumi")
-	# A lesson left before it was finished counts for nothing: the new conversation starts clean,
-	# key ideas unticked. A finished lesson taken again stays finished.
+	title = frappe.db.get_value("Course Lesson", lesson, "title")
 	evidence = _evidence(enrollment.name, lesson)
-	if evidence and evidence.status == "Graded":
-		_save_evidence(enrollment, lesson, kind, flow_session=session)
-	else:
-		evidence = _save_evidence(enrollment, lesson, kind, status="Recorded", flow_session=session, passed=0)
-		ideas.forget_confirmations(evidence.name)
+	taken_before = bool(evidence and evidence.status == "Graded")
+	# Built once at most: a brief searches the course material, and Start needs it only when no
+	# session waits, first to look for one the cache lost and then to open a new one.
+	brief = cache(lambda: _tutor_brief(enrollment, lesson, taken_before=taken_before))
+	session = (
+		openings.take(enrollment.name, lesson, setup.TUTOR, title, brief)
+		or conversation.open_tutor(title, enrollment.member, brief()).name
+	)
+	frappe.db.set_value("LMS Enrollment", enrollment.name, "tutor_persona", characters.TUTOR_NAME)
+	telemetry.ai_lesson_started(enrollment, "lumi", mode=mode, again=taken_before)
+	_renew_memory(enrollment.name)
+	if taken_before:
+		# Gone through again after it was finished: a fresh run, with its key ideas from nothing,
+		# and what it misses is what the next check looks at. The lesson stays done and the
+		# course's pass stands: nothing graded changes, and a learner brushing up must not show
+		# as not passed. What they told Lumi stays too.
+		evidence = _save_evidence(enrollment, lesson, kind, flow_session=session)
+		evidence.db_set("idea_state", None, update_modified=False)
+		return session
+	# A lesson left before it was finished counts for nothing: the new conversation starts
+	# clean, key ideas unticked.
+	evidence = _save_evidence(enrollment, lesson, kind, status="Recorded", flow_session=session, passed=0)
+	ideas.forget_confirmations(evidence.name)
 	return session
 
 
-def start_roleplay(lesson: str) -> str:
+def start_roleplay(lesson: str, mode: str | None = None) -> str:
 	course, kind, data = _lesson(lesson)
 	_require_kind(kind, "roleplay")
 	enrollment = get_enrollment(course)
-	session = openings.take(enrollment.name, lesson) or _open_roleplay(enrollment, lesson, data).name
-	telemetry.ai_lesson_started(enrollment, "roleplay")
+	title = frappe.db.get_value("Course Lesson", lesson, "title")
+	brief = cache(lambda: _roleplay_brief(enrollment, data))
+	session = (
+		openings.take(enrollment.name, lesson, setup.ROLE_PLAY, title, brief)
+		or conversation.learner_session(setup.ROLE_PLAY, title, enrollment.member, brief()).name
+	)
+	_renew_memory(enrollment.name)
 	# A graded role-play taken again keeps its grade until the new attempt is graded, so starting
 	# over and walking away cannot take a low score out of the course score.
 	evidence = _evidence(enrollment.name, lesson)
+	telemetry.ai_lesson_started(
+		enrollment, "roleplay", mode=mode, again=bool(evidence and evidence.status == "Graded")
+	)
 	if evidence and evidence.status == "Graded":
 		_save_evidence(enrollment, lesson, kind, flow_session=session)
 	else:
@@ -227,25 +301,40 @@ def start_roleplay(lesson: str) -> str:
 	return session
 
 
-def _open_tutor(enrollment, lesson: str, data: dict):
-	course = frappe.get_doc("LMS Course", enrollment.course)
-	return conversation.open_tutor(
-		course,
+def _renew_memory(enrollment: str) -> None:
+	"""A lesson begins: what the learner told Lumi is kept for seven more days from now."""
+	situations.touch(enrollment)
+	about_learner.remember(enrollment, None)
+
+
+def _open_tutor(enrollment: "LMSEnrollment", lesson: str, data: dict) -> Document:
+	title = frappe.db.get_value("Course Lesson", lesson, "title")
+	return conversation.open_tutor(title, enrollment.member, _tutor_brief(enrollment, lesson))
+
+
+def _tutor_brief(enrollment: "LMSEnrollment", lesson: str, taken_before: bool = False) -> str:
+	return conversation.tutor_brief(
+		frappe.get_doc("LMS Course", enrollment.course),
 		enrollment.member,
-		frappe.db.get_value("Course Lesson", lesson, "title"),
 		learner.lesson_key_ideas(lesson, enrollment.course),
 		_practice_tests(enrollment.course),
 		situations.recall(enrollment),
+		about_learner.recall(enrollment.member),
+		taken_before=taken_before,
 	)
 
 
-def _open_roleplay(enrollment, lesson: str, data: dict):
+def _open_roleplay(enrollment: "LMSEnrollment", lesson: str, data: dict) -> Document:
 	return conversation.learner_session(
 		setup.ROLE_PLAY,
 		frappe.db.get_value("Course Lesson", lesson, "title"),
 		enrollment.member,
-		conversation.roleplay_brief(data, situations.recall(enrollment)),
+		_roleplay_brief(enrollment, data),
 	)
+
+
+def _roleplay_brief(enrollment: "LMSEnrollment", data: dict) -> str:
+	return conversation.roleplay_brief(data, situations.recall(enrollment))
 
 
 def _practice_tests(course: str) -> dict:
@@ -300,13 +389,14 @@ def finish_roleplay(lesson: str) -> None:
 		frappe.throw(
 			_("Reply to the character at least once, then finish."), title=_("Nothing to Review Yet")
 		)
+	graded = json.loads(evidence.response or "{}").get("transcript")
+	if evidence.status == "Graded" and graded == transcript:
+		frappe.throw(_("This role-play is graded. Start it again to try again."), title=_("Already Graded"))
 	frappe.db.set_value(
 		EVIDENCE, evidence.name, {"status": "Grading", "response": json.dumps({"transcript": transcript})}
 	)
-	member = frappe.session.user
-	# nosemgrep: frappe-setuser - grading runs as the system; the learner is put back in finally
-	frappe.set_user("Administrator")
-	try:
+	# Grading runs as the system.
+	with acting_as("Administrator"):
 		if not frappe.db.exists("Flow Agent", setup.GRADER):
 			setup.ensure_agents()
 		grader = new_session(
@@ -325,9 +415,6 @@ def finish_roleplay(lesson: str) -> None:
 				}
 			)
 		)
-	finally:
-		# nosemgrep: frappe-setuser - restores the learner after a system step
-		frappe.set_user(member)
 
 
 def record_grade(evidence_name: str, score: int, criteria: list, feedback: str) -> None:
@@ -350,7 +437,7 @@ def record_grade(evidence_name: str, score: int, criteria: list, feedback: str) 
 	_announce_graded(evidence)
 
 
-def _announce_graded(evidence) -> None:
+def _announce_graded(evidence: "LMSLessonEvidence") -> None:
 	"""Tell the learner's page the lesson has its result, so its steps and Finish catch up."""
 	frappe.publish_realtime(
 		"lms_lesson_graded",
@@ -360,27 +447,19 @@ def _announce_graded(evidence) -> None:
 	)
 
 
-def _lesson_finished(evidence) -> None:
+def _lesson_finished(evidence: "LMSLessonEvidence") -> None:
 	"""Mark the lesson complete for its learner, as if they had pressed Next, then recount."""
-	from lms.lms.doctype.course_lesson.course_lesson import save_progress
-
-	learner_user = evidence.member
-	current = frappe.session.user
-	if current != learner_user:
-		# nosemgrep: frappe-setuser - progress is recorded as the learner it belongs to; put back in finally
-		frappe.set_user(learner_user)
-	try:
+	# Progress is recorded as the learner it belongs to.
+	with acting_as(evidence.member):
 		save_progress(evidence.lesson, evidence.course)
-	finally:
-		if current != learner_user:
-			# nosemgrep: frappe-setuser - restores the caller after recording the learner's progress
-			frappe.set_user(current)
 	refresh_enrollment(evidence.enrollment)
 	_report_finished(evidence)
 
 
-def _report_finished(evidence) -> None:
+def _report_finished(evidence: "LMSLessonEvidence") -> None:
 	"""How the lesson went, as numbers, for product events: never what the learner said."""
+	if not telemetry.tracking():
+		return
 	enrollment = frappe.db.get_value(
 		"LMS Enrollment", evidence.enrollment, ["course", "member_type"], as_dict=True
 	)
@@ -397,6 +476,11 @@ def _report_finished(evidence) -> None:
 		points = len(learner.ai_block(evidence.lesson, "roleplay").get("rubric") or [])
 		covered = conversation.covered_points(evidence.flow_session) if evidence.flow_session else []
 		properties = {"score": cint(evidence.score), "points": points, "points_covered": len(covered)}
+	if evidence.flow_session:
+		# Whether learners would rather speak or type, and how long a lesson takes them.
+		properties.update(conversation.reply_counts(evidence.flow_session))
+		started = frappe.db.get_value("Flow Session", evidence.flow_session, "creation")
+		properties["minutes"] = round(time_diff_in_seconds(now_datetime(), started) / 60) if started else None
 	telemetry.ai_lesson_finished(enrollment, evidence, **properties)
 
 
@@ -406,7 +490,9 @@ def _report_finished(evidence) -> None:
 def refresh_enrollment(enrollment_name: str) -> dict:
 	"""Recompute the learner's score and whether they passed, from their lessons and quizzes."""
 	enrollment = frappe.get_doc("LMS Enrollment", enrollment_name)
-	course = frappe.get_doc("LMS Course", enrollment.course)
+	course = frappe.get_cached_value(
+		"LMS Course", enrollment.course, [*PASSING_RULES, "acknowledgement_text"], as_dict=True
+	)
 	scores = _scores(enrollment)
 	score = round(sum(scores) / len(scores)) if scores else 0
 	requirements = {
@@ -424,8 +510,7 @@ def refresh_enrollment(enrollment_name: str) -> dict:
 		"started_on": started,
 		"passed_on": (enrollment.passed_on or now_datetime()) if passed else None,
 	}
-	if any(enrollment.get(k) != v for k, v in values.items()):
-		frappe.db.set_value("LMS Enrollment", enrollment.name, values, update_modified=False)
+	update_enrollment(enrollment.name, values)
 	if passed and not enrollment.passed_on:
 		telemetry.ai_course_passed(enrollment, score)
 	return {
@@ -438,7 +523,7 @@ def refresh_enrollment(enrollment_name: str) -> dict:
 	}
 
 
-def _scores(enrollment) -> list[float]:
+def _scores(enrollment: "LMSEnrollment") -> list[float]:
 	"""Every graded scenario and role-play, and each of the course's quizzes at its best attempt."""
 	scores = [
 		flt(score)
@@ -481,20 +566,15 @@ def _course_quizzes(course: str) -> list[str]:
 	return learner.Outline(course).quizzes()
 
 
-def tutor_session(course: str) -> str:
-	"""The learner's question-and-answer chat about the course, kept across visits."""
-	enrollment = get_enrollment(course)
-	if enrollment.tutor_session and frappe.db.exists("Flow Session", enrollment.tutor_session):
-		return enrollment.tutor_session
-	title = frappe.db.get_value("LMS Course", course, "title")
-	session = conversation.learner_session(setup.QUERIES, title, enrollment.member)
-	frappe.db.set_value("LMS Enrollment", enrollment.name, "tutor_session", session.name)
-	return session.name
-
-
 def acknowledge(course: str) -> dict:
 	enrollment = get_enrollment(course)
+	if cint(enrollment.progress) < 100:
+		frappe.throw(
+			_("Finish every lesson before you confirm you understand the course."),
+			title=_("Lessons Not Done"),
+		)
 	frappe.db.set_value("LMS Enrollment", enrollment.name, "acknowledged_on", now_datetime())
+	telemetry.ai_course_acknowledged(enrollment)
 	return refresh_enrollment(enrollment.name)
 
 
@@ -509,14 +589,13 @@ def sign_off(enrollment_name: str) -> dict:
 
 def reset(enrollment_name: str) -> None:
 	"""Start an enrollment over: its lesson results, progress and opening conversations."""
-	enrollment = frappe.get_doc("LMS Enrollment", enrollment_name)
+	# Locked first, as every writer of the learner's results does.
+	enrollment = frappe.get_doc("LMS Enrollment", enrollment_name, for_update=True)
 	frappe.db.delete(EVIDENCE, {"enrollment": enrollment.name})
 	frappe.db.delete("LMS Course Progress", {"course": enrollment.course, "member": enrollment.member})
-	if quizzes := _course_quizzes(enrollment.course):
-		frappe.db.delete("LMS Quiz Submission", {"quiz": ("in", quizzes), "member": enrollment.member})
+	delete_attempts(_course_quizzes(enrollment.course), enrollment.member)
 	openings.forget(enrollment.name)
-	frappe.db.set_value(
-		"LMS Enrollment",
+	update_enrollment(
 		enrollment.name,
 		{
 			"progress": 0,
@@ -527,6 +606,9 @@ def reset(enrollment_name: str) -> None:
 			"acknowledged_on": None,
 			"signed_off_by": None,
 			"learner_situations": None,
+			"learner_situations_on": None,
+			"learner_about": None,
+			"learner_about_on": None,
 		},
 	)
 
@@ -534,23 +616,36 @@ def reset(enrollment_name: str) -> None:
 def reset_lesson(enrollment_name: str, lesson: str) -> None:
 	"""Start one lesson over for a learner: its result, its progress and, for a check, its quiz
 	attempts. The Finish lesson goes with it, since the course is no longer complete."""
-	enrollment = frappe.get_doc("LMS Enrollment", enrollment_name)
+	enrollment = frappe.get_doc("LMS Enrollment", enrollment_name, for_update=True)
 	if frappe.db.get_value("Course Lesson", lesson, "course") != enrollment.course:
 		frappe.throw(_("This lesson is not part of the course."), title=_("Wrong Lesson"))
-	outline = learner.Outline(enrollment.course)
-	lessons = [lesson, *([finish] if (finish := outline.finish()) else [])]
 	frappe.db.delete(EVIDENCE, {"enrollment": enrollment.name, "lesson": lesson})
-	frappe.db.delete("LMS Course Progress", {"member": enrollment.member, "lesson": ("in", lessons)})
-	if quiz := outline.quiz(lesson):
-		frappe.db.delete("LMS Quiz Submission", {"quiz": quiz, "member": enrollment.member})
+	if quiz := learner.Outline(enrollment.course).quiz(lesson):
+		delete_attempts([quiz], enrollment.member)
 	openings.forget(enrollment.name)
-	from lms.lms.utils import get_course_progress
-
-	progress = get_course_progress(enrollment.course, enrollment.member)
-	# Cleared first, so the recount decides afresh whether they still pass.
+	# What they told Lumi goes too: a lesson an instructor starts over must not recall their
+	# earlier answers. A learner who takes a lesson again keeps them.
 	frappe.db.set_value(
-		"LMS Enrollment", enrollment.name, {"progress": progress, "passed_on": None, "current_lesson": lesson}
+		"LMS Enrollment",
+		enrollment.name,
+		{
+			"learner_situations": None,
+			"learner_situations_on": None,
+			"learner_about": None,
+			"learner_about_on": None,
+		},
 	)
+	_undo_lesson(enrollment, lesson)
+
+
+def _undo_lesson(enrollment: "LMSEnrollment", lesson: str) -> None:
+	"""The lesson no longer counts as done, nor does the Finish lesson, since the course is no
+	longer complete. The recount then decides afresh whether they still pass."""
+	finish = learner.Outline(enrollment.course).finish()
+	lessons = [lesson, *([finish] if finish else [])]
+	frappe.db.delete("LMS Course Progress", {"member": enrollment.member, "lesson": ("in", lessons)})
+	progress = get_course_progress(enrollment.course, enrollment.member)
+	update_enrollment(enrollment.name, {"progress": progress, "passed_on": None, "current_lesson": lesson})
 	refresh_enrollment(enrollment.name)
 
 
@@ -564,44 +659,19 @@ def publish(course: str) -> None:
 	doc.save()
 
 
-def course_summary(course: str) -> dict:
-	"""How far the course's learners are: the course dashboard's numbers."""
-	from lms.lms.student_view import STAFF_MEMBER_TYPE
-
-	rows = frappe.get_all(
-		"LMS Enrollment",
-		filters={"course": course, "member_type": ("!=", STAFF_MEMBER_TYPE)},
-		fields=["name", "member", "progress", "score", "passed_on", "started_on", "due_date"],
-	)
-	today = getdate()
-	members = scored_members(course)
-	scored = [flt(row.score) for row in rows if row.member in members]
-	return {
-		"course": course,
-		"enrolled": len(rows),
-		"passed": sum(bool(row.passed_on) for row in rows),
-		"in_progress": sum(bool(row.started_on) and not row.passed_on for row in rows),
-		"not_started": sum(not row.started_on for row in rows),
-		"overdue": sum(
-			bool(row.due_date) and not row.passed_on and getdate(row.due_date) < today for row in rows
-		),
-		"average_score": round(sum(scored) / len(scored)) if scored else None,
-	}
-
-
 # Evidence
 
 
-def _evidence(enrollment: str, lesson: str):
+def _evidence(enrollment: str, lesson: str) -> "LMSLessonEvidence | None":
 	name = frappe.db.get_value(EVIDENCE, {"enrollment": enrollment, "lesson": lesson})
 	return frappe.get_doc(EVIDENCE, name) if name else None
 
 
-def _is_done(evidence) -> bool:
+def _is_done(evidence: "LMSLessonEvidence | None") -> bool:
 	return bool(evidence) and evidence.status == "Graded"
 
 
-def _save_evidence(enrollment, lesson: str, kind: str, **values):
+def _save_evidence(enrollment: "LMSEnrollment", lesson: str, kind: str, **values: Any) -> "LMSLessonEvidence":
 	# Two requests at once (a double click on Start) wait here for each other, so the second
 	# finds the row the first made instead of making another.
 	frappe.db.get_value("LMS Enrollment", enrollment.name, "name", for_update=True)
@@ -632,7 +702,7 @@ def ai_lesson_done(lesson: str, member: str) -> bool:
 	return bool(frappe.db.exists(EVIDENCE, {"lesson": lesson, "member": member, "status": "Graded"}))
 
 
-def _rest_complete(outline, finish: str, member: str) -> bool:
+def _rest_complete(outline: "Outline", finish: str, member: str) -> bool:
 	"""Whether the learner completed every lesson of the course but its Finish."""
 	others = [lesson.name for lesson in outline.lessons if lesson.name != finish]
 	done = frappe.db.count(
@@ -651,25 +721,17 @@ def _complete_finish(course: str, member: str) -> None:
 		return
 	if frappe.db.exists("LMS Course Progress", {"lesson": finish, "member": member, "status": "Complete"}):
 		return
-	from lms.lms.doctype.course_lesson.course_lesson import save_progress
 
-	current = frappe.session.user
-	if current != member:
-		# nosemgrep: frappe-setuser - progress is recorded as the learner it belongs to; put back in finally
-		frappe.set_user(member)
-	try:
+	# Progress is recorded as the learner it belongs to.
+	with acting_as(member):
 		save_progress(finish, course)
-	finally:
-		if current != member:
-			# nosemgrep: frappe-setuser - restores the caller after recording the learner's progress
-			frappe.set_user(current)
 
 
-def learner_activity(doc, method=None) -> None:
+def learner_activity(doc: Document, method: str | None = None) -> None:
 	"""doc_event on an enrollment's progress or a quiz submission: recount the learner's AI course.
-	The recount writes with set_value, which fires no on_update, so it never calls itself."""
+	The recount's own write calls it once more, when it finds nothing left to change."""
 	course = doc.get("course")
-	if not course or not frappe.db.get_value("LMS Course", course, "built_with_ai"):
+	if not course or not frappe.get_cached_value("LMS Course", course, "built_with_ai"):
 		return
 	if enrollment := frappe.db.get_value("LMS Enrollment", {"course": course, "member": doc.member}):
 		refresh_enrollment(enrollment)
@@ -679,245 +741,5 @@ def learner_activity(doc, method=None) -> None:
 # How a learner is doing, lesson by lesson
 
 
-def learner_summary(enrollment_name: str) -> dict:
-	"""What the Finish lesson and the progress dialog show: each lesson's result, the score, what to
-	work on, and which of the course's rules are met."""
-	enrollment = frappe.get_doc("LMS Enrollment", enrollment_name)
-	state = refresh_enrollment(enrollment.name)
-	course = frappe.get_doc("LMS Course", enrollment.course)
-	outline = learner.Outline(enrollment.course)
-	results = {
-		row.lesson: row
-		for row in frappe.get_all(
-			EVIDENCE,
-			filters={"enrollment": enrollment.name},
-			fields=["lesson", "status", "score", "passed", "feedback", "criteria", "response", "idea_state"],
-		)
-	}
-	lessons = [_lesson_result(enrollment, outline, row, results.get(row.name)) for row in outline.lessons]
-	lessons = [row for row in lessons if row]
-	return {
-		"enrollment": enrollment.name,
-		"course": course.name,
-		"course_title": course.title,
-		"member": enrollment.member,
-		"member_name": frappe.db.get_value("User", enrollment.member, "full_name"),
-		**state,
-		"passing_score": cint(course.passing_score) if course.require_passing_score else None,
-		"require_acknowledgement": course.require_acknowledgement,
-		"require_sign_off": course.require_sign_off,
-		"acknowledged_on": enrollment.acknowledged_on,
-		"signed_off_by": enrollment.signed_off_by,
-		"done": sum(1 for row in lessons if row["done"]),
-		"total": len(lessons),
-		"last_active": _last_active(enrollment),
-		"work_on": _work_on(enrollment),
-		"lessons": lessons,
-	}
-
-
-def _lesson_result(enrollment, outline, lesson, evidence) -> dict | None:
-	"""One lesson's line: its kind, whether it is done, its score and a short detail."""
-	kind = outline.kind(lesson.name)
-	quiz = None if kind else outline.quiz(lesson.name)
-	if not kind and not quiz:
-		return None
-	row = {
-		"name": lesson.name,
-		"title": lesson.title,
-		"number": lesson.number,
-		"kind": kind or "quiz",
-		"done": False,
-		"score": None,
-		"passed": None,
-		"detail": "",
-	}
-	if quiz:
-		return row | _quiz_result(quiz, enrollment.member)
-	if kind == "lumi":
-		ideas_all = outline.key_ideas(lesson.name)
-		known = ideas.progress(evidence) if evidence else {}
-		confirmed = sum(1 for idea in ideas_all if known.get(idea["idea"], {}).get("confirmed"))
-		row["detail"] = _("{0} of {1} key ideas").format(confirmed, len(ideas_all))
-		row["confirmed"], row["total"] = confirmed, len(ideas_all)
-	elif kind == "roleplay" and evidence:
-		criteria = json.loads(evidence.criteria or "[]")
-		met = sum(1 for c in criteria if cint(c.get("score")) >= DEFAULT_PASS_MARK)
-		row["detail"] = _("{0} of {1} points").format(met, len(criteria)) if criteria else ""
-		row["transcript"] = json.loads(evidence.response or "{}").get("transcript") or []
-	if evidence:
-		row.update(
-			{
-				"done": evidence.status == "Graded",
-				"grading": evidence.status == "Grading",
-				"started": True,
-				"score": evidence.score if kind in SCORED_KINDS else None,
-				"passed": evidence.passed,
-				"feedback": evidence.feedback,
-			}
-		)
-	return row
-
-
-def _quiz_result(quiz: str, member: str) -> dict:
-	attempts = frappe.get_all(
-		"LMS Quiz Submission",
-		filters={"quiz": quiz, "member": member},
-		fields=["score", "score_out_of", "percentage", "passing_percentage"],
-		order_by="percentage desc",
-		limit=1,
-	)
-	if not attempts:
-		return {"quiz": quiz}
-	best = attempts[0]
-	return {
-		"quiz": quiz,
-		"done": True,
-		"started": True,
-		"score": round(flt(best.percentage)),
-		"passed": int(flt(best.percentage) >= flt(best.passing_percentage)),
-		"detail": _("{0} of {1} right").format(cint(best.score), cint(best.score_out_of)),
-	}
-
-
-def _last_active(enrollment):
-	def newest(doctype: str, filters: dict):
-		rows = frappe.get_all(doctype, filters=filters, pluck="modified", order_by="modified desc", limit=1)
-		return rows[0] if rows else None
-
-	mine = {"course": enrollment.course, "member": enrollment.member}
-	times = [
-		newest(EVIDENCE, {"enrollment": enrollment.name}),
-		newest("LMS Course Progress", mine),
-		newest("LMS Quiz Submission", mine),
-	]
-	return max((t for t in times if t), default=None)
-
-
-def _work_on(enrollment) -> str | None:
-	"""The change the grader asked for in the learner's weakest role-play: the last sentence of
-	its feedback, which is written as one thing to change."""
-	rows = frappe.get_all(
-		EVIDENCE,
-		filters={"enrollment": enrollment.name, "kind": "roleplay", "status": "Graded"},
-		fields=["score", "feedback"],
-		order_by="score asc",
-		limit=1,
-	)
-	if not rows or not rows[0].feedback or cint(rows[0].score) >= 100:
-		return None
-	sentences = [s.strip() for s in rows[0].feedback.replace("\n", " ").split(". ") if s.strip()]
-	return sentences[-1].rstrip(".") + "." if sentences else None
-
-
 def my_enrollment(course: str) -> str:
 	return get_enrollment(course).name
-
-
-def save_lesson_block(lesson: str, title: str | None, data: dict) -> None:
-	"""An instructor's change to a lesson's AI part, from the Plan tab: its title and block data."""
-	from lms.lms.ai.tools import MIN_KEY_IDEAS
-
-	kind = learner.lesson_kind(lesson)
-	if not kind:
-		frappe.throw(_("This lesson has no AI part."), title=_("Not an AI Lesson"))
-	if kind == "lumi":
-		data["points"] = [p for p in data.get("points") or [] if (p.get("heading") or "").strip()]
-		if len(data["points"]) < MIN_KEY_IDEAS:
-			frappe.throw(
-				_("A lesson with Lumi needs at least {0} key ideas.").format(MIN_KEY_IDEAS),
-				title=_("Too Few Key Ideas"),
-			)
-	doc = frappe.get_doc("Course Lesson", lesson)
-	content = json.loads(doc.content or "{}")
-	for block in content.get("blocks") or []:
-		if block.get("type") == kind:
-			block["data"] = data
-			break
-	doc.content = json.dumps(content, ensure_ascii=False)
-	if title and title.strip():
-		doc.title = title.strip()
-	doc.save()
-
-
-def remove_lesson(lesson: str) -> None:
-	"""Take a lesson out of the plan, with the quiz drafted for it when nobody has taken it, and its
-	minutes off the course's estimate. Finish stays: every course ends with it."""
-	from lms.lms.ai.course_plan import _delete_quiz
-	from lms.lms.api import delete_lesson
-
-	course, chapter = frappe.db.get_value("Course Lesson", lesson, ["course", "chapter"])
-	outline = learner.Outline(course)
-	if outline.finish() == lesson:
-		frappe.throw(
-			_("Every course ends with Finish, so it cannot be removed."), title=_("Cannot Remove Lesson")
-		)
-	quiz = outline.quiz(lesson)
-	drafted = quiz if quiz in course_plan.drafted_quizzes(course) else None
-	estimate = cint(frappe.db.get_value("LMS Course", course, "estimated_minutes"))
-	minutes = cint(outline.block(lesson)[1].get("minutes"))
-	if quiz and not minutes:
-		# A check's block keeps no minutes: it has what the plan's other lessons leave of the estimate.
-		others = sum(
-			cint(outline.block(row.name)[1].get("minutes")) for row in outline.lessons if row.name != lesson
-		)
-		minutes = max(0, estimate - others)
-	delete_lesson(lesson, chapter)
-	if drafted:
-		_delete_quiz(drafted)
-	if minutes:
-		frappe.db.set_value("LMS Course", course, "estimated_minutes", max(0, estimate - minutes))
-
-
-def save_check(lesson: str, title: str, questions: int) -> None:
-	"""Rename a check and set how many of its bank's questions each learner gets. The course keeps
-	the number, so a rebuilt plan asks as many."""
-	course = frappe.db.get_value("Course Lesson", lesson, "course")
-	quiz = learner.Outline(course).quiz(lesson)
-	if not quiz:
-		frappe.throw(_("This lesson has no check."), title=_("Questions in the Check"))
-	bank = frappe.db.count("LMS Quiz Question", {"parent": quiz})
-	if not 1 <= questions <= bank:
-		frappe.throw(_("Pick between 1 and {0} questions.").format(bank), title=_("Questions in the Check"))
-	frappe.db.set_value("Course Lesson", lesson, "title", title)
-	doc = frappe.get_doc("LMS Quiz", quiz)
-	# At the bank's size the limit is off: everyone gets every question.
-	doc.limit_questions_to = questions if questions < bank else 0
-	# Saved as a document, so the quiz's total marks follow the new number. A quiz the plan drafted
-	# for this course belongs to the system; any other quiz is saved as the caller may.
-	drafted = doc.drafted_for_course == course
-	# nosemgrep: lms-unjustified-ignore-permissions - only a quiz drafted for this course, whose builder the caller is
-	doc.save(ignore_permissions=drafted)
-	frappe.db.set_value("LMS Course", course, "check_questions", questions)
-
-
-def plan_lessons(course: str) -> list[dict]:
-	"""The Plan tab's lessons: each with its kind, its block and, for a check, its quiz's numbers."""
-	rows = []
-	outline = learner.Outline(course)
-	for lesson in outline.lessons:
-		kind = outline.kind(lesson.name)
-		quiz = None if kind else outline.quiz(lesson.name)
-		finish = not kind and not quiz and outline.block(lesson.name, "finish")[0] == "finish"
-		row = {
-			"name": lesson.name,
-			"title": lesson.title,
-			"number": lesson.number,
-			"course": course,
-			"kind": kind or ("quiz" if quiz else ("finish" if finish else "lesson")),
-		}
-		if kind:
-			row["data"] = outline.block(lesson.name, kind)[1]
-		if quiz:
-			details = frappe.db.get_value(
-				"LMS Quiz", quiz, ["title", "passing_percentage", "limit_questions_to"], as_dict=True
-			)
-			total = frappe.db.count("LMS Quiz Question", {"parent": quiz})
-			row["quiz"] = {
-				"name": quiz,
-				"questions": cint(details.limit_questions_to) or total,
-				"bank": total,
-				"passing_percentage": details.passing_percentage,
-			}
-		rows.append(row)
-	return rows

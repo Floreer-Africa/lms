@@ -33,6 +33,15 @@
 					@create-chapter="openChapterForm"
 					@add-lesson="onAddLesson"
 				/>
+				<!-- A lesson the plan made shows read only; its plan changes it. -->
+				<AIPlanLessonView
+					v-else-if="selected && madeByPlan"
+					:key="`plan-${selected.name}`"
+					:courseName="props.course.data.name"
+					:lessonName="selected.name"
+					@saved="outline.reload()"
+					@notPlanned="notPlanned.add(selected.name)"
+				/>
 				<!-- Nothing while the outline is missing after a failed fetch: a
 				     lesson can't be resolved, and the empty state would lie. -->
 				<LessonForm
@@ -89,33 +98,34 @@
 			</div>
 		</aside>
 
-		<BottomSheet v-if="isCompact" v-model="showChapters">
-			<template #header>
-				<CourseChaptersHeader
-					class="flex-1"
-					:count="outline.data?.length"
-					@add-chapter="openAddChapter"
-					@upload-scorm="openScormUpload"
-				/>
-			</template>
-			<CourseOutline
-				v-if="props.course?.data"
-				:courseName="props.course.data.name"
-				:allowEdit="true"
-				:inlineSelect="true"
-				:selectedLessonNumber="selected?.number"
-				@select-lesson="onSelectLesson"
-				@lesson-deleted="onLessonDeleted"
-				@chapter-deleted="onChapterDeleted"
-				@add-lesson="onAddLesson"
+		<BottomSheet v-if="isCompact" v-model:open="showChapters">
+			<CourseChaptersHeader
+				class="sticky top-0 z-10 bg-surface-base px-5 pb-3 pt-1"
+				:count="outline.data?.length"
+				@add-chapter="openAddChapter"
+				@upload-scorm="openScormUpload"
 			/>
+			<!-- Dragging a lesson must reorder it, not swipe the sheet shut. -->
+			<div data-no-sheet-drag class="px-2 pb-4">
+				<CourseOutline
+					v-if="props.course?.data"
+					:courseName="props.course.data.name"
+					:allowEdit="true"
+					:inlineSelect="true"
+					:selectedLessonNumber="selected?.number"
+					@select-lesson="onSelectLesson"
+					@lesson-deleted="onLessonDeleted"
+					@chapter-deleted="onChapterDeleted"
+					@add-lesson="onAddLesson"
+				/>
+			</div>
 		</BottomSheet>
 
 		<ScormUploadDialog
 			v-if="props.course?.data"
 			v-model:open="showScormUpload"
 			:courseName="props.course.data.name"
-			@added="outline.reload()"
+			@added="reloadOutline()"
 		/>
 
 		<VideoStatistics
@@ -127,10 +137,20 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+	computed,
+	defineAsyncComponent,
+	onBeforeUnmount,
+	onMounted,
+	reactive,
+	ref,
+	watch,
+} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Button, createResource } from 'frappe-ui'
+import { BottomSheet, Button } from 'frappe-ui'
+import { useFrappeGetCall, useFrappeCache } from '@/data'
 import { useSidebar } from '@/stores/sidebar'
+import { useSettings } from '@/stores/settings'
 import { useScreenSize } from '@/utils/composables'
 import CourseOutline from '@/components/CourseOutline.vue'
 import CourseEditorEmptyState from '@/components/CourseEditorEmptyState.vue'
@@ -144,10 +164,10 @@ import {
 } from '@/composables/useFlowChanges'
 import { setFormSource } from '@/composables/formTracking'
 import { useTelemetry } from '@framework/ui/telemetry/index'
-import BottomSheet from '@/components/BottomSheet.vue'
 import SkeletonLoader from '@/components/SkeletonLoader.vue'
 import ListSkeleton from '@/components/Skeletons/ListSkeleton.vue'
 import LessonForm from '@/pages/LessonForm.vue'
+import { PLAN_LESSON_ICONS } from '@/utils/planLesson'
 import VideoStatistics from '@/components/Modals/VideoStatistics.vue'
 import {
 	SELECTION_PARAMS,
@@ -156,6 +176,11 @@ import {
 	selectionQuery,
 	targetFromQuery,
 } from '@/utils/courseOutline'
+
+// Only an AI course needs it, and it brings the quiz player with it.
+const AIPlanLessonView = defineAsyncComponent(() =>
+	import('@/components/Courses/AIPlanLessonView.vue')
+)
 
 const props = defineProps({
 	course: { type: Object, required: true },
@@ -228,6 +253,19 @@ const selected = computed(() =>
 	)
 )
 
+// In a course built with AI, a lesson with Lumi, a role-play, a scenario or a drafted check.
+// Lessons the plan view found it did not make, despite their icon.
+const notPlanned = reactive(new Set())
+const madeByPlan = computed(() => {
+	const name = selected.value?.name
+	if (!name || !props.course?.data?.built_with_ai || notPlanned.has(name))
+		return false
+	const lesson = (outline.data ?? [])
+		.flatMap((chapter) => chapter.lessons ?? [])
+		.find((l) => l.name === name)
+	return PLAN_LESSON_ICONS.includes(lesson?.icon)
+})
+
 // "Add Lesson" opens an empty form; LessonForm creates the lesson once it has a
 // title.
 // `source` says which control asked, for the lesson_created event.
@@ -254,26 +292,29 @@ function onLessonCreated({ name, chapter }) {
 		source: draft.source,
 	})
 	target.value = { kind: 'lesson', name, token: draft.token, chapter }
-	outline.reload()
+	reloadOutline()
 }
 
-// Reflect an autosaved lesson title/preview-flag in the shared outline
-// resource. `outline` here is the same cached instance CourseOutline renders,
-// so mutating it in place updates the sidebar with no extra request. A brand
-// new lesson needs a reload to pull in its outline row.
+// Reflect an autosaved lesson title/preview-flag in every cached outline of
+// the course, so the sidebar updates with no extra request. A brand new lesson
+// needs a reload to pull in its outline row.
 function onLessonSaved({ name, title, include_in_preview, isNew }) {
 	if (isNew) {
-		outline.reload()
+		reloadOutline()
 		return
 	}
-	for (const chapter of outline.data ?? []) {
-		const lesson = chapter.lessons?.find((l) => l.name === name)
-		if (lesson) {
-			lesson.title = title
-			lesson.include_in_preview = include_in_preview ? 1 : 0
-			break
+	const rename = (body) => {
+		for (const chapter of body?.message ?? []) {
+			const lesson = chapter.lessons?.find((l) => l.name === name)
+			if (lesson) {
+				lesson.title = title
+				lesson.include_in_preview = include_in_preview ? 1 : 0
+				break
+			}
 		}
+		return body
 	}
+	for (const key of cache.getKeys(outlineKey())) cache.setData(key, rename)
 }
 
 // The outline reports a specific lesson/chapter delete. If the lesson open in the
@@ -307,26 +348,31 @@ function onSelectLesson({ chapterNumber, lessonNumber }) {
 	showChapters.value = false
 }
 
-const outline = createResource({
-	url: 'lms.lms.utils.get_course_outline',
-	cache: ['course_outline', props.course?.data?.name],
-	makeParams() {
-		return {
-			course: props.course?.data?.name,
-			progress: false,
-		}
-	},
-	// auto:false: the resource fires from the course-name watcher below once
-	// the parent's course.data resolves. Auto-firing on mount would call the
-	// endpoint with course=undefined when CourseEditor mounts before the
-	// parent's course resource has loaded.
-	auto: false,
+const OUTLINE_METHOD =
+	'lms.lms.doctype.course_chapter.course_chapter.get_course_outline'
+const courseName = computed(() => props.course?.data?.name)
+// Fires once the parent's course resolves; a switched course drops the old
+// outline so the default can't resolve against it.
+const outlineCall = useFrappeGetCall(
+	() => (courseName.value ? OUTLINE_METHOD : null),
+	() => ({ course: courseName.value, progress: false }),
+	undefined,
+	{ keepPreviousData: false, persist: true }
+)
+const outline = reactive({
+	data: computed(() => outlineCall.data.value?.message),
+	loading: outlineCall.isValidating,
 })
+
+// Every cached outline of this course, so CourseOutline's sidebar follows too.
+const cache = useFrappeCache()
+const outlineKey = () => [OUTLINE_METHOD, { course: courseName.value }]
+const reloadOutline = () => cache.invalidate(outlineKey())
 
 useCourseFlowChanges(props.course)
 useFlowChanges({
 	doctypes: ['Course Chapter', 'Course Lesson'],
-	reload: () => outline.reload(),
+	reload: reloadOutline,
 })
 
 // Our own URL writes come back through the route watcher; skip those, and
@@ -379,13 +425,8 @@ watch(
 watch(
 	() => props.course?.data?.name,
 	(name, previous) => {
-		// A target belongs to its course: re-read it from the route on a switch,
-		// and drop the old outline so the default can't resolve against it.
-		if (previous && name !== previous) {
-			outline.reset()
-			target.value = targetFromRoute()
-		}
-		if (name) outline.fetch()
+		// A target belongs to its course: re-read it from the route on a switch.
+		if (previous && name !== previous) target.value = targetFromRoute()
 	},
 	{ immediate: true }
 )
@@ -480,8 +521,12 @@ function openChapters() {
 	showChapters.value = true
 }
 
-const lessonHasVideo = computed(() =>
-	Boolean(lessonFormRef.value?.lessonHasVideo?.())
+const settingsStore = useSettings()
+// Nothing is recorded while watch tracking is off, so there is nothing to show.
+const hasVideoStatistics = computed(
+	() =>
+		Boolean(lessonFormRef.value?.lessonHasVideo?.()) &&
+		Boolean(Number(settingsStore.settings.data?.track_video_watch_time))
 )
 const showStats = ref(false)
 const statsLessonName = computed(() => lessonFormRef.value?.lessonName?.())
@@ -525,7 +570,7 @@ function openScormUpload() {
 defineExpose({
 	saveSelectedLesson,
 	isDirty,
-	lessonHasVideo,
+	hasVideoStatistics,
 	openVideoStats,
 	outlineVisible,
 	lessonIndex,
