@@ -8,23 +8,25 @@
  "engine": "InnoDB",
  "field_order": [
   "title",
-  "video_link",
+  "category",
   "tags",
   "column_break_3",
-  "instructors",
-  "people",
-  "category",
-  "status",
-  "column_break_htgn",
-  "image",
+  "video_link",
   "card_gradient",
   "icon",
+  "column_break_htgn",
+  "image",
+  "people_section",
+  "people",
+  "instructors",
+  "status",
   "section_break_7",
   "published",
   "published_on",
   "column_break_10",
   "upcoming",
   "featured",
+  "column_break_settings",
   "disable_self_learning",
   "enforce_lesson_completion",
   "section_break_18",
@@ -41,13 +43,13 @@
   "column_break_acoj",
   "enable_certification",
   "evaluation",
+  "max_evaluations",
   "section_break_vqbh",
   "course_price",
   "currency",
   "enable_country_prices",
   "prices",
   "column_break_sflq",
-  "evaluator",
   "timezone",
   "tab_4_tab",
   "statistics_section",
@@ -64,12 +66,12 @@
   "knowledge_base",
   "drafting_session",
   "draft_error",
+  "uncovered_goal",
   "ai_material_section",
   "source_files",
   "source_urls",
   "source_courses",
   "ai_teaching_section",
-  "key_ideas",
   "check_questions",
   "estimated_minutes",
   "ai_passing_section",
@@ -81,6 +83,10 @@
   "recurrence"
  ],
  "fields": [
+  {
+   "fieldname": "column_break_settings",
+   "fieldtype": "Column Break"
+  },
   {
    "fieldname": "title",
    "fieldtype": "Data",
@@ -126,7 +132,6 @@
   },
   {
    "default": "0",
-   "description": "Students must complete each lesson before the next one becomes available. A lesson a student cannot complete (quiz attempts exhausted, or a SCORM package that never reports completion) will block every lesson after it.",
    "fieldname": "enforce_lesson_completion",
    "fieldtype": "Check",
    "label": "Enforce Lesson Completion"
@@ -160,7 +165,8 @@
    "label": "Instructors",
    "max_height": "50px",
    "options": "Course Instructor",
-   "reqd": 1
+   "hidden": 1,
+   "permlevel": 2
   },
   {
    "fieldname": "section_break_7",
@@ -318,13 +324,6 @@
    "label": "Paid Certificate"
   },
   {
-   "depends_on": "evaluation",
-   "fieldname": "evaluator",
-   "fieldtype": "Link",
-   "label": "Evaluator",
-   "options": "Course Evaluator"
-  },
-  {
    "fieldname": "card_gradient",
    "fieldtype": "Select",
    "label": "Color",
@@ -345,9 +344,18 @@
   },
   {
    "depends_on": "evaluation",
+   "description": "How many evaluations a learner can book for this course. Cancelled ones do not count. 0 for no limit.",
+   "fieldname": "max_evaluations",
+   "fieldtype": "Int",
+   "label": "Maximum Evaluations",
+   "non_negative": 1
+  },
+  {
+   "depends_on": "evaluation",
    "fieldname": "timezone",
    "fieldtype": "Data",
-   "label": "Timezone"
+   "label": "Timezone",
+   "mandatory_depends_on": "evaluation"
   },
   {
    "default": "0",
@@ -414,6 +422,14 @@
    "read_only": 1
   },
   {
+   "description": "Parts of the goal the material says nothing about, from the last plan",
+   "fieldname": "uncovered_goal",
+   "fieldtype": "Small Text",
+   "hidden": 1,
+   "label": "Goal Not in Material",
+   "read_only": 1
+  },
+  {
    "fieldname": "ai_material_section",
    "fieldtype": "Section Break",
    "label": "Material"
@@ -442,13 +458,6 @@
    "fieldname": "ai_teaching_section",
    "fieldtype": "Section Break",
    "label": "Teaching"
-  },
-  {
-   "default": "7",
-   "description": "How many key ideas a lesson with Lumi covers when the plan is built.",
-   "fieldname": "key_ideas",
-   "fieldtype": "Int",
-   "label": "Key Ideas"
   },
   {
    "default": "5",
@@ -508,11 +517,15 @@
    "options": "Once\nYearly"
   },
   {
-   "description": "Who edits, grades and runs live classes. Editors are mirrored into Instructors, Graders into the evaluator fields.",
+   "description": "Editors edit the course. Graders evaluate and grade; learners are booked with the first Grader first.",
    "fieldname": "people",
    "fieldtype": "Table",
    "label": "People",
    "options": "LMS Role Assignment"
+  },
+  {
+   "fieldname": "people_section",
+   "fieldtype": "Section Break"
   }
  ],
  "is_published_field": "published",
@@ -531,7 +544,7 @@
   }
  ],
  "make_attachments_public": 1,
- "modified": "2026-12-04 21:00:00.000000",
+ "modified": "2026-12-15 11:27:49.380461",
  "modified_by": "sayali@frappe.io",
  "module": "LMS",
  "name": "LMS Course",
@@ -542,6 +555,7 @@
    "delete": 1,
    "email": 1,
    "export": 1,
+   "import": 1,
    "print": 1,
    "read": 1,
    "report": 1,
@@ -552,20 +566,18 @@
   {
    "create": 1,
    "delete": 1,
-   "email": 1,
    "export": 1,
    "import": 1,
    "print": 1,
    "read": 1,
    "report": 1,
-   "role": "Course Creator",
+   "role": "LMS Instructor",
    "share": 1,
    "write": 1
   },
   {
    "create": 1,
    "delete": 1,
-   "email": 1,
    "export": 1,
    "import": 1,
    "print": 1,
@@ -574,6 +586,40 @@
    "role": "Moderator",
    "share": 1,
    "write": 1
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "LMS Instructor",
+   "write": 1
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "Moderator",
+   "write": 1
+  },
+  {
+   "permlevel": 2,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "permlevel": 2,
+   "read": 1,
+   "role": "Moderator",
+   "write": 1
+  },
+  {
+   "read": 1,
+   "role": "LMS Evaluator"
   }
  ],
  "row_format": "Dynamic",

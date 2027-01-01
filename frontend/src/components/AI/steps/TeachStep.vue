@@ -22,33 +22,92 @@
 					<template v-if="stepLabel">· {{ stepLabel }}</template>
 				</div>
 			</div>
-			<!-- Key ideas stay one glance away: a small progress strip that opens
-			     into the list, instead of a column that takes the exercise's room. -->
+			<!-- Key ideas stay one glance away: a small progress strip that opens the
+			     lesson's notes over the chat, so reading them never moves the conversation. -->
+			<Popover
+				v-if="ideas.length && !isMobile"
+				v-model:open="showIdeas"
+				side="bottom"
+				align="end"
+				:autoFocus="false"
+				@open="focusIdeas"
+			>
+				<template #trigger>
+					<button type="button" :class="stripClass" :aria-expanded="showIdeas">
+						<ProgressTiles v-bind="tiles" />
+						<span :class="chevronClass" aria-hidden="true" />
+					</button>
+				</template>
+				<template #default>
+					<!-- Focus lands on the panel, not its first idea, so a click shows no ring there
+					     and Tab still goes straight into the list. -->
+					<div
+						ref="ideasPanel"
+						tabindex="-1"
+						:aria-label="__('Key ideas')"
+						class="flex max-h-[min(560px,calc(100dvh-10rem))] w-[420px] outline-none max-w-[calc(100vw-2rem)] flex-col"
+						data-testid="key-ideas-popover"
+					>
+						<div
+							class="flex items-center justify-between gap-3 px-4 pb-2 pt-3.5"
+						>
+							<div class="text-base font-semibold text-ink-gray-9">
+								{{ __('Key ideas') }}
+							</div>
+							<div class="text-p-xs text-ink-gray-6">{{ coveredLabel }}</div>
+						</div>
+						<KeyIdeas :ideas="ideas" class="overflow-y-auto px-4 pb-2" />
+					</div>
+				</template>
+			</Popover>
 			<button
-				v-if="ideas.length"
+				v-else-if="ideas.length"
 				type="button"
-				class="flex items-center gap-2 rounded-4 border border-outline-gray-2 px-2.5 py-1.5 text-p-xs text-ink-gray-8 hover:bg-surface-gray-1"
+				:class="stripClass"
 				:aria-expanded="showIdeas"
 				@click="showIdeas = !showIdeas"
 			>
-				<ProgressTiles
-					:done="confirmed"
-					:total="ideas.length"
-					:label="__('{0} of {1} key ideas').format(confirmed, ideas.length)"
-				/>
-				<span
-					class="size-3.5"
-					:class="showIdeas ? 'lucide-chevron-up' : 'lucide-chevron-down'"
-					aria-hidden="true"
-				/>
+				<ProgressTiles v-bind="tiles" />
+				<span :class="chevronClass" aria-hidden="true" />
 			</button>
+			<!-- What Lumi keeps, one tap away beside the key ideas, so a learner can know it before
+			     they share anything. -->
+			<InfoTip
+				:label="__('What {0} remembers').format(TUTOR_NAME)"
+				:text="
+					__(
+						'{0} remembers what you tell her until seven days after your last lesson.'
+					).format(TUTOR_NAME)
+				"
+			/>
+			<!-- Only on a conversation opened again: on a new one, Start was a moment ago. -->
+			<!-- An icon alone on a phone, where the lesson's title needs the room. -->
+			<Button
+				v-if="resumed && session"
+				variant="ghost"
+				:loading="starting"
+				:aria-label="__('Start over')"
+				:title="__('Start over')"
+				data-testid="start-over"
+				@click="startOver"
+			>
+				<span class="flex items-center gap-1.5">
+					<span class="lucide-rotate-ccw size-4" aria-hidden="true" />
+					<span class="hidden sm:inline">{{ __('Start over') }}</span>
+				</span>
+			</Button>
 			<slot name="actions" />
 		</div>
-		<KeyIdeas
-			v-if="showIdeas"
-			:ideas="ideas"
-			class="border-b border-outline-gray-1 px-4 py-3 sm:px-6"
-		/>
+		<!-- On a phone the notes come up from the bottom, with the room to read them. -->
+		<BottomSheet
+			v-if="isMobile"
+			v-model:open="showIdeas"
+			:title="__('Key ideas')"
+			data-testid="key-ideas-sheet"
+		>
+			<div class="px-4 pb-1 text-p-xs text-ink-gray-6">{{ coveredLabel }}</div>
+			<KeyIdeas :ideas="ideas" class="px-3" />
+		</BottomSheet>
 		<div v-if="!session" class="flex-1 overflow-y-auto">
 			<div
 				class="mx-auto flex w-full max-w-[820px] flex-col items-center px-4 py-10 text-center sm:px-6 sm:py-16"
@@ -80,14 +139,25 @@
 						__('Nothing here is graded, so think out loud.')
 					}}</span>
 				</p>
-				<Button
+				<!-- Side by side: the next step leads, and going through it again is the second choice. -->
+				<div
 					v-if="ready"
-					class="mt-6"
-					variant="solid"
-					:label="__('Next step')"
-					@click="emit('next')"
-				/>
-				<template v-if="canListen && !ready">
+					class="mt-6 flex flex-wrap items-center justify-center gap-2"
+				>
+					<Button
+						variant="solid"
+						:label="__('Next step')"
+						@click="emit('next')"
+					/>
+					<Button
+						variant="subtle"
+						:loading="starting"
+						:label="__('Go through it again')"
+						data-testid="take-again"
+						@click="start"
+					/>
+				</div>
+				<template v-if="showModePicker && !ready">
 					<p class="mt-6 text-p-sm text-ink-gray-7">
 						{{ __('How would you like to talk?') }}
 					</p>
@@ -119,15 +189,7 @@
 					</p>
 				</template>
 				<Button
-					v-if="ready"
-					class="mt-2"
-					variant="ghost"
-					:loading="starting"
-					:label="__('Go through it again')"
-					@click="start"
-				/>
-				<Button
-					v-else
+					v-if="!ready"
 					class="mt-6"
 					variant="solid"
 					:loading="starting"
@@ -152,7 +214,7 @@
 				:message-actions="['simpler', 'replay', 'source']"
 				:commands="commands"
 				:waiting-text="__('{0} is typing', [TUTOR_NAME])"
-				:done="ready"
+				:done="ready && allConfirmed"
 				@messages="refreshSoon"
 				@moment="recordMoment"
 			>
@@ -194,13 +256,15 @@
 
 <script setup lang="ts">
 import { lessonApi } from '@/utils/lessonApi'
-import { computed, inject, onBeforeUnmount, ref } from 'vue'
-import { Button, toast } from 'frappe-ui'
+import { computed, inject, nextTick, onBeforeUnmount, ref } from 'vue'
+import { BottomSheet, Button, Popover, dialog, toast } from 'frappe-ui'
 import type { Socket } from 'socket.io-client'
 import FlowChat from '@/components/AI/FlowChat.vue'
+import InfoTip from '@/components/InfoTip.vue'
 import CharacterAvatar from '@/components/AI/CharacterAvatar.vue'
 import KeyIdeas, { type KeyIdea } from '@/components/AI/KeyIdeas.vue'
 import ProgressTiles from '@/components/AI/ProgressTiles.vue'
+import { useScreenSize } from '@/utils/composables'
 import { useOpening } from '@/composables/useOpening'
 import {
 	preferredMode,
@@ -210,6 +274,7 @@ import {
 } from '@/composables/useVoice'
 import { TUTOR_NAME } from '@/utils/characters'
 import { toolLabels } from '@/utils/lessonChat'
+import { resourceErrorMessage } from '@/utils/resource'
 
 const props = withDefaults(
 	defineProps<{
@@ -227,7 +292,10 @@ const socket = inject<Socket>('$socket')
 
 const { canListen } = useVoice()
 // Typing is the first choice and the one a learner starts on; Speak stays a tap away.
-const mode = ref<VoiceMode>(preferredMode() || 'type')
+const savedMode = preferredMode()
+const mode = ref<VoiceMode>(savedMode || 'type')
+// A learner who chose before starts in that mode and switches from the chat.
+const showModePicker = canListen && !savedMode
 const modes = [
 	{ value: 'type' as const, label: __('Type'), icon: 'lucide-keyboard' },
 	{ value: 'speak' as const, label: __('Speak'), icon: 'lucide-mic' },
@@ -235,10 +303,32 @@ const modes = [
 
 const starting = ref(false)
 const showIdeas = ref(false)
-// A lesson always opens on its start screen. Leaving mid-conversation counts as not done,
-// so coming back starts Lumi again; only a conversation started on this visit is shown.
-const session = ref<string | null>(null)
+const { isMobile } = useScreenSize()
+const ideasPanel = ref<HTMLElement | null>(null)
+const focusIdeas = () => nextTick(() => ideasPanel.value?.focus())
+const stripClass =
+	'flex items-center gap-2 rounded-4 border border-outline-gray-2 px-2.5 py-1.5 text-p-xs text-ink-gray-8 hover:bg-surface-gray-1'
+const chevronClass = computed(() => [
+	'size-3.5',
+	showIdeas.value ? 'lucide-chevron-up' : 'lucide-chevron-down',
+])
+const tiles = computed(() => ({
+	done: confirmed.value,
+	total: props.ideas.length,
+	label: __('{0} of {1} key ideas').format(confirmed.value, props.ideas.length),
+}))
+const coveredLabel = computed(() =>
+	__('{0} of {1} covered').format(confirmed.value, props.ideas.length)
+)
+// A lesson left unfinished a short while ago opens where it was: the server keeps the
+// conversation and each confirmed key idea, so a page loaded again by mistake loses nothing.
+// That holds for a finished lesson being gone through again, too. Any other lesson opens on
+// its start screen.
 const ready = computed(() => props.activity.evidence?.status === 'Graded')
+const session = ref<string | null>(props.activity.resume || null)
+// Gone through again, a finished lesson stays finished; its run ends with its last key idea.
+const allConfirmed = computed(() => props.ideas.every((idea) => idea.confirmed))
+const resumed = ref(Boolean(session.value))
 const confirmed = computed(
 	() => props.ideas.filter((idea) => idea.confirmed).length
 )
@@ -250,7 +340,7 @@ const opening = useOpening(
 	() => 'lumi',
 	() => canListen && mode.value === 'speak'
 )
-if (!ready.value) opening.prepare()
+if (!ready.value && !session.value) opening.prepare()
 
 const commands = [
 	{
@@ -280,14 +370,37 @@ const start = async () => {
 	starting.value = true
 	try {
 		await opening.ready()
-		session.value = await lessonApi.startTeaching(props.lesson)
+		session.value = await lessonApi.startTeaching(
+			props.lesson,
+			canListen ? mode.value : 'unavailable'
+		)
+		resumed.value = false
 		emit('refresh')
 	} catch (err) {
-		toast.error((err as Error).message)
+		toast.error(resourceErrorMessage(err))
 	} finally {
 		starting.value = false
 	}
 }
+
+// Starting over opens a new conversation and unticks the key ideas, so it is asked for twice.
+const startOver = () =>
+	dialog.confirm({
+		title: __('Start this lesson over?'),
+		message: __(
+			'{0} starts again from the beginning, and the key ideas you have covered are cleared.'
+		).format(TUTOR_NAME),
+		actions: [
+			{
+				label: __('Start over'),
+				variant: 'solid',
+				onClick: async ({ close }: { close: () => void }) => {
+					close()
+					await start()
+				},
+			},
+		],
+	})
 
 // A missed moment counts against its idea, so the final check can come back to it.
 const recordMoment = (payload: Record<string, unknown>) => {
@@ -297,7 +410,6 @@ const recordMoment = (payload: Record<string, unknown>) => {
 		.recordMoment(props.lesson, {
 			idea: (payload.idea as number | null) ?? null,
 			correct: Boolean(payload.correct),
-			confidence: (payload.confidence as string) || null,
 		})
 		.catch(() => null)
 }

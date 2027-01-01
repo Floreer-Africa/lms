@@ -93,7 +93,8 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Button, call, createResource, toast } from 'frappe-ui'
+import { Button, toast } from 'frappe-ui'
+import { useFrappe, useFrappeGetCall } from '@/data'
 import { useCoursePickerItems } from '@/composables/useCoursePickerItems'
 import PickerDialog from '@/components/InlineEdit/PickerDialog.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
@@ -102,6 +103,8 @@ import ListSkeleton from '@/components/Skeletons/ListSkeleton.vue'
 import SkeletonText from '@/components/Skeletons/SkeletonText.vue'
 import CourseThumbnail from '@/components/Courses/CourseThumbnail.vue'
 import type { StudentViewMode } from '@/composables/useStudentView'
+import { injectBatchForm } from '@/pages/Batches/composables/useBatchForm'
+import type { LMSBatch } from '@/types/lms/LMSBatch'
 
 interface BatchCourseCard {
 	name: string
@@ -134,23 +137,13 @@ const count = defineModel<number>('count')
 
 const pickerOpen = ref<boolean>(false)
 
-const courses = createResource({
-	url: 'lms.lms.utils.get_batch_courses',
-	makeParams: () => ({
+const { call } = useFrappe()
+const courses = useFrappeGetCall<{ message: BatchCourseCard[] }>(
+	() => (props.batchName ? 'lms.lms.batches.details.get_batch_courses' : null),
+	() => ({
 		batch: props.batchName,
 		student_view: props.studentView ?? null,
-	}),
-})
-
-watch(
-	[() => props.batchName, () => props.studentView],
-	([name]) => {
-		if (!name) return
-		// A slow response for the previous batch would overwrite this one.
-		courses.abort()
-		courses.reload()
-	},
-	{ immediate: true }
+	})
 )
 
 const picker = useCoursePickerItems(
@@ -163,11 +156,14 @@ if (draft.value) picker.load()
 
 const isPending = computed<boolean>(
 	() =>
-		!draft.value && Boolean(props.batchName) && !courses.data && !courses.error
+		!draft.value &&
+		Boolean(props.batchName) &&
+		!courses.data.value &&
+		!courses.error.value
 )
 
 const cards = computed<BatchCourseCard[]>(() => {
-	if (!draft.value) return courses.data || []
+	if (!draft.value) return courses.data.value?.message || []
 	return draft.value
 		.map((name) => picker.byName.value[name])
 		.filter(Boolean)
@@ -200,16 +196,21 @@ const selectedCourses = computed<string[]>(() =>
 const errorMessage = (error: { messages?: string[] }, fallback: string) =>
 	error.messages?.[0] || fallback
 
-function insertCourse(course: string) {
-	return call('frappe.client.insert', {
-		doc: {
-			doctype: 'Batch Course',
-			course,
-			parent: props.batchName,
-			parenttype: 'LMS Batch',
-			parentfield: 'courses',
-		},
-	})
+const form = injectBatchForm()
+
+/** Resolves to the batch, whose People now have the course's Graders. */
+function insertCourse(course: string): Promise<LMSBatch> {
+	return call
+		.post<{ message: LMSBatch }>('frappe.client.insert', {
+			doc: {
+				doctype: 'Batch Course',
+				course,
+				parent: props.batchName,
+				parenttype: 'LMS Batch',
+				parentfield: 'courses',
+			},
+		})
+		.then(({ message }) => message)
 }
 
 async function addCourses(names: string[]): Promise<void> {
@@ -219,7 +220,10 @@ async function addCourses(names: string[]): Promise<void> {
 	}
 	// One at a time: each insert appends a row to the same batch.
 	try {
-		for (const name of names) await insertCourse(name)
+		for (const name of names) {
+			const batch = await insertCourse(name)
+			form?.addPeople?.(batch.people)
+		}
 	} catch (error) {
 		toast.error(
 			errorMessage(
@@ -229,7 +233,7 @@ async function addCourses(names: string[]): Promise<void> {
 		)
 	}
 	pickerOpen.value = false
-	courses.reload()
+	courses.mutate()
 }
 
 function openPicker(): void {
@@ -242,13 +246,14 @@ function removeCourse(course: BatchCourseCard): void {
 		draft.value = draft.value.filter((name) => name !== course.name)
 		return
 	}
-	call('frappe.client.delete', {
-		doctype: 'Batch Course',
-		name: course.batch_course,
-	})
+	call
+		.post('frappe.client.delete', {
+			doctype: 'Batch Course',
+			name: course.batch_course,
+		})
 		.then(() => {
 			toast.success(__('Course removed from batch'))
-			courses.reload()
+			courses.mutate()
 		})
 		.catch((error: { messages?: string[] }) => {
 			toast.error(errorMessage(error, __('Could not remove the course')))

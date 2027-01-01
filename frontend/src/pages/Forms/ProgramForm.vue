@@ -17,7 +17,14 @@
 		</template>
 		<template #default>
 			<div data-testid="program-fields" class="text-base">
-				<div class="space-y-5 pb-5">
+				<p
+					v-if="canWrite === false"
+					data-testid="program-read-only-note"
+					class="mb-4 text-ink-gray-6"
+				>
+					{{ __('Only the authors of this program can edit it.') }}
+				</p>
+				<fieldset :disabled="!canEdit" class="space-y-5 pb-5">
 					<FormControl
 						v-model="program.name"
 						:label="__('Title')"
@@ -39,14 +46,14 @@
 							@change="dirty = true"
 						/>
 					</div>
-				</div>
+				</fieldset>
 
 				<div class="pb-5">
 					<div class="flex items-center justify-between mt-5 mb-4">
 						<div class="text-lg-semibold text-ink-gray-9">
 							{{ __('Courses') }}
 						</div>
-						<Button @click="openChildForm('course')">
+						<Button v-if="canEdit" @click="openChildForm('course')">
 							<template #prefix>
 								<span class="lucide-plus size-4" />
 							</template>
@@ -60,7 +67,7 @@
 						:columns="courseColumns"
 						:rows="program.program_courses"
 						:options="{
-							selectable: true,
+							selectable: canEdit,
 							resizeColumn: true,
 							showTooltip: false,
 						}"
@@ -80,8 +87,9 @@
 								:list="program.program_courses"
 								:item-key="'course'"
 								group="items"
+								:disabled="!canEdit"
 								@end="updateOrder"
-								class="cursor-move"
+								:class="{ 'cursor-move': canEdit }"
 							>
 								<template #item="{ element: row }">
 									<ListRow :row="row" />
@@ -108,9 +116,11 @@
 						v-else
 						icon="lucide-book-open"
 						:message="
-							__(
-								'Add the courses learners take in this program, in the order they should take them.'
-							)
+							canEdit
+								? __(
+										'Add the courses learners take in this program, in the order they should take them.'
+								  )
+								: __('No courses in this program yet.')
 						"
 					/>
 				</div>
@@ -135,7 +145,7 @@
 								</template>
 								{{ __('Progress Summary') }}
 							</Button>
-							<Button @click="openChildForm('member')">
+							<Button v-if="canEdit" @click="openChildForm('member')">
 								<template #prefix>
 									<span class="lucide-plus size-4" />
 								</template>
@@ -147,9 +157,9 @@
 						docked-banner
 						v-if="program.program_members?.length > 0"
 						:columns="memberColumns"
-						:rows="program.program_members"
-						row-key="member"
-						:options="{ selectable: true }"
+						:rows="memberRows"
+						row-key="key"
+						:options="{ selectable: canEdit }"
 					>
 						<template #selection-actions="{ unselectAll, selections }">
 							<Button
@@ -167,9 +177,11 @@
 						v-else
 						icon="lucide-users"
 						:message="
-							__(
-								'Add the people who should take this program. They get every course in it.'
-							)
+							canEdit
+								? __(
+										'Add the people who should take this program. They get every course in it.'
+								  )
+								: __('No members in this program yet.')
 						"
 					/>
 				</div>
@@ -203,9 +215,7 @@
 							v-if="currentForm == 'member'"
 							v-model="member"
 							doctype="User"
-							:filters="{
-								ignore_user_type: 1,
-							}"
+							query="lms.lms.users.search.search_users"
 							:label="__('Program Member')"
 							:onCreate="
 								(value: string, close: () => void) =>
@@ -224,7 +234,7 @@
 		</template>
 		<template #actions>
 			<HeaderButton
-				v-if="!isNew"
+				v-if="!isNew && canEdit"
 				data-testid="program-delete"
 				:label="__('Delete program')"
 				icon="lucide-trash-2"
@@ -233,6 +243,7 @@
 				@click="deleteProgram()"
 			/>
 			<HeaderButton
+				v-if="canEdit"
 				data-testid="program-save"
 				:label="isNew ? __('Create') : __('Save')"
 				variant="solid"
@@ -244,16 +255,17 @@
 </template>
 <script setup lang="ts">
 import SectionEmptyState from '@/components/SectionEmptyState.vue'
+import { Badge, Button, Dialog, dialog, FormControl, toast } from 'frappe-ui'
 import {
-	Badge,
-	Button,
-	createDocumentResource,
-	createListResource,
-	Dialog,
-	FormControl,
-	toast,
-} from 'frappe-ui'
-import type { FrappeResourceError } from 'frappe-ui'
+	useFrappe,
+	useFrappeCreateDoc,
+	useFrappeDeleteDoc,
+	useFrappeGetCall,
+	useFrappeGetDoc,
+	useFrappeUpdateDoc,
+	useFrappeMutation,
+} from '@/data'
+import type { FrappeError } from '@/data'
 import {
 	ListSelectBanner,
 	ListView,
@@ -262,7 +274,7 @@ import {
 	ListRows,
 	ListRow,
 } from 'frappe-ui/experimental'
-import { computed, inject, ref, watch, getCurrentInstance } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
 
 import { Program, ProgramCourse, ProgramMember } from '@/types'
 import { openSettings } from '@/utils'
@@ -276,8 +288,9 @@ import Draggable from 'vuedraggable'
 import ProgramProgressSummary from '@/components/Programs/ProgramProgressSummary.vue'
 import FormSkeleton from '@/components/Skeletons/FormSkeleton.vue'
 import { useLoadingAnnouncement } from '@/utils/a11y'
-import { resourceErrorMessage, submitResource } from '@/utils/resource'
+import { resourceErrorMessage } from '@/utils/resource'
 import { withoutSelectedRows } from '@/utils/programSelection'
+import { useCan } from '@/data/can'
 
 const showFormDialog = ref(false)
 const currentForm = ref<'course' | 'member'>('course')
@@ -286,9 +299,6 @@ const member = ref<string>('')
 const showProgressDialog = ref(false)
 const dirty = ref(false)
 const user = inject<any>('$user')
-
-const app = getCurrentInstance()
-const { $dialog } = app!.appContext.config.globalProperties
 
 const props = withDefaults(
 	defineProps<{
@@ -323,8 +333,14 @@ const canManageProgram = computed(() => {
 	// Cast because Window has no read_only_mode declaration.
 	if ((window as Window & { read_only_mode?: boolean }).read_only_mode)
 		return false
-	return Boolean(user.data?.is_moderator || user.data?.is_instructor)
+	return Boolean(user.data?.can_create_program)
 })
+
+// Non-authors can read a program but the server refuses their writes.
+const { data: canWrite } = useCan('LMS Program', 'write', () =>
+	isNew.value ? undefined : programId.value
+)
+const canEdit = computed(() => canWrite.value === true)
 
 const refusal = computed(() =>
 	canManageProgram.value
@@ -341,52 +357,62 @@ const program = ref<Program>({
 	program_members: [],
 })
 
-// This form owns its LMS Program resource instead of the parent's list resource
-// (`cache: ['program']`). Deliberately a DIFFERENT cache key: reusing the
-// parent's would hand back its cached instance and make insert.onSuccess refetch
-// it behind the page's back, which is exactly the bare reload the `saved` emit
-// exists to avoid. Edits still reach the list for free — setValue.onSuccess
-// calls updateRowInListResource, which patches the row in every registered list
-// resource for the doctype (listResource.js:144).
-const programs = createListResource({
-	doctype: 'LMS Program',
-	cache: ['programForm'],
-	auto: false,
-})
+// The parent list refetches on `saved`, so saving needs no list of its own.
+const { call } = useFrappe()
+const { createDoc, loading: creating } = useFrappeCreateDoc<Program>()
+const { updateDoc, loading: updating } = useFrappeUpdateDoc<Program>()
+const { deleteDoc } = useFrappeDeleteDoc()
 
 // C4: edit mode used to be seeded from the parent's in-memory array. On a cold
 // deep link that array is empty, so the form rendered as if the program had no
 // title and no child rows — and a Save from that state posted the emptiness
-// back over the real record. Fetch our own document instead, exactly as
-// JobForm.vue:182-190 does. createDocumentResource returns undefined when
-// `name` is falsy (documentResource.js:15), hence the optional chaining.
-const programDoc = createDocumentResource({
-	doctype: 'LMS Program',
-	name: isNew.value ? undefined : programId.value,
-	auto: !isNew.value,
-	onError(err: FrappeResourceError) {
-		toast.warning(resourceErrorMessage(err, __('Error')))
-	},
-})
+// back over the real record. Fetch our own document instead.
+const programDoc = useFrappeGetDoc<Program>(
+	'LMS Program',
+	() => (isNew.value ? null : programId.value),
+	undefined,
+	{
+		onError(err: FrappeError) {
+			toast.warning(resourceErrorMessage(err, __('Error')))
+		},
+	}
+)
 
-const programCourses = createListResource({
-	doctype: 'LMS Program Course',
-	pageLength: 99999,
-	fields: ['course', 'course_title', 'name', 'idx'],
-	parent: 'LMS Program',
-	orderBy: 'idx',
-	onSuccess(data: ProgramCourse[]) {
-		program.value.program_courses = data
+// A child doctype is listed through get_list with its parent, as before (POST).
+const programCourses = useFrappeGetCall<{ message: ProgramCourse[] }>(
+	() => (isNew.value ? null : 'frappe.client.get_list'),
+	() => ({
+		doctype: 'LMS Program Course',
+		parent: 'LMS Program',
+		fields: ['course', 'course_title', 'name', 'idx'],
+		filters: {
+			parent: programId.value,
+			parenttype: 'LMS Program',
+			parentfield: 'program_courses',
+		},
+		order_by: 'idx',
+		limit_page_length: 99999,
+	}),
+	undefined,
+	undefined,
+	'POST'
+)
+
+// Copies: reordering rewrites each row's idx, and the fetched rows are cached.
+watch(
+	() => programCourses.data.value?.message,
+	(rows) => {
+		if (rows) program.value.program_courses = rows.map((row) => ({ ...row }))
 	},
-})
+	{ immediate: true }
+)
 
 // Both halves of an existing program land before its fields show, so a Save
 // can never post a half-loaded program back.
 const isPending = computed(() => {
 	if (isNew.value) return false
-	const docPending = !programDoc?.doc && !programDoc?.get.error
-	const coursesPending = programCourses.list.loading && !programCourses.data
-	return docPending || coursesPending
+	const docPending = !programDoc.data.value && !programDoc.error.value
+	return docPending || programCourses.isLoading.value
 })
 
 const loadingAnnouncement = useLoadingAnnouncement(
@@ -394,20 +420,9 @@ const loadingAnnouncement = useLoadingAnnouncement(
 	() => ''
 )
 
-const fetchCourses = () => {
-	programCourses.update({
-		filters: {
-			parent: programId.value,
-			parenttype: 'LMS Program',
-			parentfield: 'program_courses',
-		},
-	})
-	programCourses.reload()
-}
-
 // Members come from the doc: the child list API drops permlevel-1 fields.
 const savedMembers = computed<ProgramMember[]>(() =>
-	[...(programDoc?.doc?.program_members ?? [])].sort((a, b) =>
+	[...(programDoc.data.value?.program_members ?? [])].sort((a, b) =>
 		String(b.creation).localeCompare(String(a.creation))
 	)
 )
@@ -423,20 +438,8 @@ const applyDoc = (doc: Program) => {
 	dirty.value = false
 }
 
-// C3: this watch had no `immediate: true`, so nothing loaded on mount. That was
-// invisible while the parent modal was always mounted first and only the prop
-// changed; a directly-mounted route renders blank without it.
 watch(
-	programId,
-	() => {
-		if (isNew.value) return
-		fetchCourses()
-	},
-	{ immediate: true }
-)
-
-watch(
-	() => programDoc?.doc,
+	() => programDoc.data.value,
 	(doc) => {
 		if (doc) applyDoc(doc)
 	},
@@ -447,12 +450,10 @@ const validateTitle = () => {
 	program.value.name = sanitizeOnWrite(program.value.name.trim())
 }
 
-const saving = computed(
-	() => programs.insert.loading || programs.setValue.loading
-)
+const saving = computed(() => creating.value || updating.value)
 
 const saveProgram = () => {
-	if (!canManageProgram.value || saving.value) return
+	if (!canManageProgram.value || !canEdit.value || saving.value) return
 	validateTitle()
 	if (isNew.value) createNewProgram()
 	else updateProgram()
@@ -465,9 +466,21 @@ const afterSave = () => {
 	saveAndReplace({ name: 'Programs' })
 }
 
+// Every read of programs but one document: the list, a program's details, and what
+// learners and the sidebar are shown.
+const programReads = [
+	['list', 'LMS Program'],
+	['lms.lms.doctype.lms_program.lms_program.get_programs'],
+	['lms.lms.doctype.lms_program.lms_program.get_program_details'],
+]
+
+const createDocMutation = useFrappeMutation({
+	run: (program: Program) => createDoc('LMS Program', program),
+	refreshes: programReads,
+})
+
 const createNewProgram = () => {
-	submitResource(
-		programs.insert,
+	createDocMutation.run(
 		{
 			...program.value,
 			title: program.value.name,
@@ -478,23 +491,64 @@ const createNewProgram = () => {
 				toast.success(__('Program created successfully'))
 				afterSave()
 			},
-			onError(err: FrappeResourceError) {
+			onError(err: FrappeError) {
 				toast.warning(resourceErrorMessage(err, __('Error')))
 			},
 		}
 	)
 }
 
-const updateProgram = () => {
-	submitResource(
-		programs.setValue,
+// A program's name is its title, so a new title renames the record.
+const renameProgram = async () => {
+	if (program.value.name === programId.value) return
+	await call.post('frappe.model.rename_doc.update_document_title', {
+		doctype: 'LMS Program',
+		docname: programId.value,
+		name: program.value.name,
+	})
+}
+
+// Saving replaces every member row, so start from the rows as they are now:
+// learners may have joined, or made progress, since the form was opened.
+const currentMembers = async (): Promise<ProgramMember[]> => {
+	const { message: latest } = await call.post<{ message: Program }>(
+		'frappe.client.get',
+		{ doctype: 'LMS Program', name: programId.value }
+	)
+	const loaded = new Set(savedMembers.value.map((row) => row.name))
+	const kept = new Set(program.value.program_members.map((row) => row.name))
+	return [
+		...latest.program_members.filter(
+			(row) => kept.has(row.name) || !loaded.has(row.name)
+		),
+		...program.value.program_members.filter((row) => !row.name),
+	]
+}
+
+// The rename is part of the save, so the reads refresh once it has landed.
+const updateDocMutation = useFrappeMutation({
+	run: async (program: Partial<Program>) => {
+		const saved = await updateDoc('LMS Program', programId.value, program)
+		await renameProgram()
+		return saved
+	},
+	refreshes: () => [...programReads, ['doc', 'LMS Program', programId.value]],
+})
+
+const updateProgram = async () => {
+	let program_members: ProgramMember[]
+	try {
+		program_members = await currentMembers()
+	} catch (err) {
+		toast.warning(resourceErrorMessage(err as FrappeError, __('Error')))
+		return
+	}
+	updateDocMutation.run(
 		{
-			// Spread first: LMS Program is `autoname: field:title`, so
-			// `program.value.name` is the docname AND what the Title input edits.
-			// Spreading it last overwrote the row being addressed with the new
-			// title, so set_value targeted a docname that does not exist yet and
-			// no program could ever be renamed.
+			// Spread first: the Title input edits `program.value.name`, and the
+			// row to save is still named what it was. renameProgram renames it.
 			...program.value,
+			program_members,
 			name: programId.value,
 		},
 		{
@@ -503,7 +557,7 @@ const updateProgram = () => {
 				toast.success(__('Program updated successfully'))
 				afterSave()
 			},
-			onError(err: FrappeResourceError) {
+			onError(err: FrappeError) {
 				toast.warning(resourceErrorMessage(err, __('Error')))
 			},
 		}
@@ -544,18 +598,21 @@ const addCourse = (close: () => void) => {
 	}
 }
 
-const addMember = (close: () => void) => {
-	if (!member.value) {
+const addMember = async (close: () => void) => {
+	const picked = member.value
+	if (!picked) {
 		toast.warning(__('Please select a member'))
 		return
 	}
 
+	// The picker holds a username; the server maps it to the user and rejects a duplicate.
 	const existingMember = program.value.program_members.find(
-		(m: ProgramMember) => m.member === member.value
+		(m: ProgramMember) => m.member_username === picked
 	)
 	if (!existingMember) {
 		program.value.program_members.push({
-			member: member.value,
+			member_username: picked,
+			full_name: picked,
 		} as ProgramMember)
 		if (!isNew.value) {
 			dirty.value = true
@@ -592,16 +649,21 @@ const remove = (
 		program.value.program_members = withoutSelectedRows(
 			program.value.program_members,
 			selectionsArray,
-			['name', 'member']
+			['name', 'member_username']
 		)
 	}
 	dirty.value = true
 	unselectAll()
 }
 
+const deleteDocMutation = useFrappeMutation({
+	run: () => deleteDoc('LMS Program', programId.value),
+	refreshes: programReads,
+})
+
 const deleteProgram = () => {
-	if (isNew.value) return
-	$dialog({
+	if (isNew.value || !canEdit.value) return
+	dialog.confirm({
 		title: __('Delete Program'),
 		message: __(
 			'Are you sure you want to delete this program? This action cannot be undone.'
@@ -611,15 +673,15 @@ const deleteProgram = () => {
 				label: __('Delete'),
 				theme: 'red',
 				variant: 'solid',
-				onClick({ close: closeDialog }: { close: () => void }) {
-					return submitResource(programs.delete, programId.value, {
+				async onClick({ close: closeDialog }: { close: () => void }) {
+					await deleteDocMutation.run(undefined, {
 						onSuccess() {
 							toast.success(__('Program deleted successfully'))
 							emit('saved')
 							closeDialog()
 							close()
 						},
-						onError(err: FrappeResourceError) {
+						onError(err: FrappeError) {
 							toast.warning(resourceErrorMessage(err, __('Error')))
 							closeDialog()
 						},
@@ -640,14 +702,16 @@ const courseColumns = computed(() => {
 	]
 })
 
+// Saved rows by name, new ones by username. Only Moderators read `member`.
+const memberRows = computed(() =>
+	program.value.program_members.map((row: ProgramMember) => ({
+		...row,
+		key: row.name || row.member_username,
+	}))
+)
+
 const memberColumns = computed(() => {
 	return [
-		{
-			label: __('Member'),
-			key: 'member',
-			width: 3,
-			align: 'left',
-		},
 		{
 			label: __('Full Name'),
 			key: 'full_name',

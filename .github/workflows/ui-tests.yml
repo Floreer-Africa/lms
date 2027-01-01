@@ -21,7 +21,7 @@ jobs:
   plan:
     name: Plan
     if: github.event_name == 'pull_request'
-    runs-on: frappe-arc
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       run: ${{ steps.plan.outputs.run }}
@@ -57,7 +57,7 @@ jobs:
     needs: plan
     if: >-
       !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.run == 'true')
-    runs-on: frappe-arc
+    runs-on: ubuntu-latest
     timeout-minutes: 60
 
     services:
@@ -125,7 +125,7 @@ jobs:
           pilot frappe --site lms.test execute frappe.utils.install.complete_setup_wizard
           pilot frappe --site lms.test execute frappe.tests.ui_test_helpers.create_test_user
           pilot frappe --site lms.test set-password frappe@example.com admin
-          pilot frappe --site lms.test execute lms.lms.utils.persona_captured
+          pilot frappe --site lms.test execute frappe.db.set_single_value --args '["LMS Settings", "persona_captured", 1]'
 
       - name: Cache Playwright browsers
         uses: actions/cache@v4

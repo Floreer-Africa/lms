@@ -24,28 +24,39 @@
 				</button>
 			</template>
 		</p>
-		<ul
-			v-if="result && wrongBlanks.length"
-			class="mt-2 space-y-0.5 text-p-xs text-ink-gray-7"
-		>
-			<li v-for="row in wrongBlanks" :key="row.blank">
-				{{ __('Blank {0}: {1}').format(row.blank, row.right) }}
-			</li>
-		</ul>
 		<div v-if="!result" class="mt-3 flex flex-wrap gap-2">
 			<Button
 				v-for="(piece, i) in pieces"
 				:key="i"
 				size="sm"
+				class="h-auto min-h-7 max-w-full py-1 [&>span]:whitespace-normal [&>span]:text-start"
 				:disabled="used(i)"
 				@click="place(piece)"
 			>
 				{{ piece }}
 			</Button>
 		</div>
+		<!-- After the check the words stay in view: the tutor may ask which of them fits. -->
+		<ul
+			v-else
+			class="mt-3 flex flex-wrap gap-2"
+			:aria-label="__('The words you could pick')"
+			data-testid="fill-pieces"
+		>
+			<li
+				v-for="(piece, i) in pieces"
+				:key="i"
+				class="rounded-4 border border-outline-gray-2 px-2 py-1 text-p-sm"
+				:class="used(i) ? 'text-ink-gray-6' : 'text-ink-gray-9'"
+			>
+				{{ piece }}
+			</li>
+		</ul>
 		<div v-if="!result" class="mt-3 flex items-center justify-between gap-3">
 			<span class="text-p-xs text-ink-gray-6">{{
-				__('Tap a piece to fill the next blank')
+				blanks === 1
+					? __('Tap a piece, tap another to change')
+					: __('Tap a piece, tap a blank to change')
 			}}</span>
 			<Button
 				variant="solid"
@@ -93,9 +104,13 @@ const filled = ref<(string | null)[]>(
 	props.result?.filled || answers.map(() => null)
 )
 
+// With one blank, a new piece replaces the one in it: people expect tapping another option
+// to change their answer. With more, a new piece only fills an empty blank, and tapping a
+// filled blank clears it, so the piece they meant to change is the one that goes.
 const place = (piece: string) => {
 	const empty = filled.value.indexOf(null)
 	if (empty !== -1) filled.value[empty] = piece
+	else if (blanks === 1) filled.value[0] = piece
 }
 
 const rows = () =>

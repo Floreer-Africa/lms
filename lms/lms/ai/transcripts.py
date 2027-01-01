@@ -5,12 +5,12 @@ Two ways in, in this order:
 1. Captions the owner or the platform already made: YouTube, Vimeo, Cloudflare Stream and Bunny.
 2. Speech recognition on the audio, for a video uploaded to the site or streamed from Cloudflare
    or Bunny: ffmpeg pulls the audio and a Whisper service writes it down. Locally that is the
-   voice sidecar (`lms_local_tts_url`); hosted, DeepInfra's Whisper (`deepinfra_api_key`).
+   voice server (see voice.py); hosted, DeepInfra's Whisper (`deepinfra_api_key`).
 
 YouTube's streams and Vimeo's are protected, so those two are captions only.
 """
 
-import json
+import os
 import re
 import shutil
 import subprocess
@@ -23,7 +23,8 @@ import frappe
 import requests
 from frappe.utils import add_days, now_datetime
 
-from lms.lms.utils import get_editorjs_blocks
+from lms.lms.ai import voice as voice_server
+from lms.lms.lessons.content import get_editorjs_blocks
 
 TRANSCRIPT_DOCTYPE = "LMS Video Transcript"
 # A video that could not be read is tried again after a week: captions get added, services
@@ -77,7 +78,7 @@ def lesson_videos(content: str | None, youtube: str | None) -> list[Video]:
 	return videos
 
 
-def embedded_video(service, source) -> Video | None:
+def embedded_video(service: object, source: object) -> Video | None:
 	if not isinstance(source, str) or not source.strip():
 		return None
 	source = source.strip()
@@ -101,7 +102,7 @@ def embedded_video(service, source) -> Video | None:
 	return None
 
 
-def youtube_id(value) -> str | None:
+def youtube_id(value: object) -> str | None:
 	"""A YouTube id from an id, a watch URL, a short URL or an embed URL."""
 	if not isinstance(value, str) or not value.strip():
 		return None
@@ -166,7 +167,7 @@ def _read(video: Video, hint: str) -> Reading:
 	return _speech(media, hint)
 
 
-def _rewritten_later(video: Video, row) -> str | None:
+def _rewritten_later(video: Video, row: frappe._dict) -> str | None:
 	"""A mis-tagged caption kept in its wrong script because the model was down when it was read:
 	try the English rewrite again now, and keep it once it works."""
 	if not (row.is_generated and not _is_english(row.language) and not row.source_language):
@@ -316,10 +317,12 @@ def _media_url(video: Video) -> str | None:
 	"""Where ffmpeg can listen to the video, when the platform allows it."""
 	if video.provider == "file":
 		try:
-			return frappe.get_doc("File", {"file_url": video.id}).get_full_path()
+			path = frappe.get_doc("File", {"file_url": video.id}).get_full_path()
 		except frappe.DoesNotExistError:
 			frappe.clear_last_message()
 			return None
+		# A File can name any URL, which ffmpeg would fetch from inside the network.
+		return path if os.path.isfile(path) else None
 	if video.provider == "cloudflare":
 		return f"https://{video.id}/manifest/video.m3u8"
 	if video.provider == "bunny":
@@ -330,7 +333,7 @@ def _media_url(video: Video) -> str | None:
 
 def speech_service() -> str | None:
 	"""Which Whisper writes speech down on this site: the local sidecar, DeepInfra, or nothing."""
-	if frappe.conf.get("lms_local_tts_url"):
+	if voice_server.server_url():
 		return "local"
 	if frappe.conf.get("deepinfra_api_key"):
 		return "deepinfra"
@@ -406,14 +409,8 @@ def transcribe_audio(service: str, audio: bytes, hint: str, filename: str = "aud
 	from urllib.parse import quote
 
 	if service == "local":
-		from lms.lms.ai.tts import voice_server_headers
-
-		base = frappe.conf.get("lms_local_tts_url").rstrip("/")
-		response = requests.post(
-			f"{base}/stt",
-			data=audio,
-			headers={"X-Hint": quote(hint[:600]), **voice_server_headers()},
-			timeout=60 * 30,
+		response = voice_server.post(
+			"/stt", data=audio, headers={"X-Hint": quote(hint[:600])}, timeout=60 * 30
 		)
 		response.raise_for_status()
 		return response.json().get("text", "")

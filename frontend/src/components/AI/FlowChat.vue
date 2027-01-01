@@ -8,8 +8,8 @@
 			:speaking="speech.speaking.value"
 			:running="running"
 			:thinking-label="toolLabel"
-			:moment="shownMoment"
-			:result="shownMoment ? results[shownMoment.id] : undefined"
+			:moment="stageMoment"
+			:result="stageMoment ? results[stageMoment.id] : undefined"
 			@answer="answerMoment"
 		>
 			<!-- What comes after the last reply, such as the way on to practice, belongs on
@@ -100,7 +100,7 @@
 						</div>
 						<MomentBlock
 							v-for="item in message.moments"
-							:key="item.id"
+							:key="momentKey(item)"
 							:id="item.id"
 							:moment="item.moment"
 							:result="results[item.id]"
@@ -113,7 +113,7 @@
 						v-if="
 							message.role === 'assistant' &&
 							message.text &&
-							(messageActions.includes('simpler') ||
+							(canSimplify(message) ||
 								(voice && messageActions.includes('replay')) ||
 								(messageActions.includes('source') && sourceOf(message)))
 						"
@@ -122,12 +122,12 @@
 						class="absolute -top-3.5 end-3 flex gap-0.5 rounded-4 border border-outline-gray-2 bg-surface-base p-0.5 opacity-0 shadow-sm transition-opacity focus-within:opacity-100 group-hover:opacity-100"
 					>
 						<Button
-							v-if="messageActions.includes('simpler')"
+							v-if="canSimplify(message)"
 							variant="ghost"
 							size="sm"
 							:label="__('Say it simpler')"
 							:disabled="running || disabled"
-							@click="saySimpler(message)"
+							@click="saySimpler"
 						/>
 						<Button
 							v-if="voice && messageActions.includes('replay')"
@@ -356,20 +356,17 @@ import {
 	watch,
 	type Ref,
 } from 'vue'
-import {
-	Avatar,
-	Button,
-	call,
-	ErrorMessage,
-	TabButtons,
-	Textarea,
-} from 'frappe-ui'
+import { Avatar, Button, ErrorMessage, TabButtons, Textarea } from 'frappe-ui'
+import { useFrappe } from '@/data'
 import { useMediaQuery } from '@vueuse/core'
 // @ts-expect-error markdown-it ships no type declarations
 import MarkdownIt from 'markdown-it'
 import {
 	KEEP_GOING,
+	SENDING,
 	MOMENT_RESULT,
+	currentMoment as currentMomentCopy,
+	momentKey,
 	useFlowChat,
 	type ChatMessage,
 	type Moment,
@@ -394,7 +391,8 @@ import {
 	oneAsk,
 	streamingShown,
 	withoutNarration,
-	withoutQuestions,
+	afterTheAsk,
+	asks,
 } from '@/utils/oneQuestion'
 
 const props = withDefaults(
@@ -512,34 +510,91 @@ const shownText = computed(() => {
 		const plain = withoutNarration(message.text)
 		const text =
 			checked.value[message.text.trim()] ??
-			(asked.has(message.turn) ? withoutQuestions(plain) : oneAsk(plain))
-		if (text.includes('?')) asked.add(message.turn)
+			(asked.has(message.turn) ? afterTheAsk(plain) : oneAsk(plain))
+		if (asks(text)) asked.add(message.turn)
 		shown.set(message.key, text)
 	}
 	return shown
 })
-// After an answer, the feedback on it gets the screen to itself for a while: the next
-// exercise waits, so the learner reads why before they are asked again. Only the typed chat
-// holds it; the voice stage already waits for the voice to finish.
+// What Lumi writes before an exercise gets the screen to itself for a while: the exercise
+// waits, so the learner reads the explanation before they are asked again. That holds after
+// an exercise answer and after a typed one alike. Only the typed chat holds it; the voice
+// stage already waits for the voice to finish.
+// The wait counts from when her words showed, not from when the exercise arrived: she writes
+// the exercise after her words, and that time is reading time already spent. Each new stream of
+// words in a turn starts the count again, so a slow tool between two lines does not use it up.
 const NEXT_EXERCISE_WAIT_MS = 7000
 const heldMoments = ref<Set<string>>(new Set())
 const seenMoments = new Set<string>()
-let afterAnswer = false
 const holdTimers: number[] = []
+const wordsShownAt = new Map<number, number>()
+const noteWords = (turn: number, again = false) => {
+	if (again || !wordsShownAt.has(turn)) wordsShownAt.set(turn, Date.now())
+}
+// A line that never streamed, such as one after the turn has asked its question, shows only once
+// it is saved: the learner starts reading it then. One that streamed was counted as it began.
+const savedWordsSeen = new Set<string>()
+let lastStreamed = ''
+// Turns and message keys count from 1 in every conversation: one started over must not read the
+// old ones.
+watch(
+	() => props.session,
+	() => {
+		wordsShownAt.clear()
+		savedWordsSeen.clear()
+		lastStreamed = ''
+	}
+)
+const noteSavedWords = () => {
+	for (const message of savedMessages.value) {
+		if (message.role !== 'assistant' || savedWordsSeen.has(message.key))
+			continue
+		savedWordsSeen.add(message.key)
+		const text = (shownText.value.get(message.key) ?? message.text).trim()
+		const streamed = lastStreamed.trim().slice(0, 40)
+		if (text && primed.value && !(streamed && text.startsWith(streamed)))
+			noteWords(message.turn, true)
+	}
+}
+watch(() => savedMessages.value.map((message) => message.key), noteSavedWords)
+const turnOf = (id: string) =>
+	savedMessages.value.find((message) =>
+		message.moments.some((item) => item.id === id)
+	)?.turn ?? currentTurn.value
+const comesWithWords = (id: string) => {
+	const own = savedMessages.value.find((message) =>
+		message.moments.some((item) => item.id === id)
+	)
+	// By what the chat shows: a line it hides, such as a handover to the exercise, is nothing
+	// to read, so the exercise does not wait for it.
+	return savedMessages.value.some(
+		(message) =>
+			message.role === 'assistant' &&
+			message.turn === own?.turn &&
+			(shownText.value.get(message.key) ?? message.text).trim()
+	)
+}
 watch(
 	() => savedMessages.value.flatMap((m) => m.moments.map((item) => item.id)),
 	(ids) => {
+		noteSavedWords()
 		for (const id of ids) {
 			if (seenMoments.has(id)) continue
 			seenMoments.add(id)
-			if (!primed.value || !afterAnswer || mode.value === 'speak') continue
+			if (!primed.value || mode.value === 'speak' || !comesWithWords(id))
+				continue
+			const turn = turnOf(id)
+			noteWords(turn)
+			const wait =
+				NEXT_EXERCISE_WAIT_MS - (Date.now() - wordsShownAt.get(turn)!)
+			if (wait <= 0) continue
 			heldMoments.value = new Set(heldMoments.value).add(id)
 			holdTimers.push(
 				window.setTimeout(() => {
 					const left = new Set(heldMoments.value)
 					left.delete(id)
 					heldMoments.value = left
-				}, NEXT_EXERCISE_WAIT_MS)
+				}, wait)
 			)
 		}
 	}
@@ -568,22 +623,43 @@ const turnAsked = computed(() =>
 		(message) =>
 			message.role === 'assistant' &&
 			message.turn === currentTurn.value &&
-			message.text.includes('?')
+			asks(message.text)
 	)
+)
+// What the turn being written has said so far, in its finished messages.
+const turnTold = computed(() =>
+	messages.value
+		.filter(
+			(message) =>
+				message.role === 'assistant' && message.turn === currentTurn.value
+		)
+		.map((message) => message.text)
+		.join('\n')
 )
 const streaming = computed(() =>
 	props.oneQuestion
-		? streamingShown(streamedText.value, turnAsked.value)
+		? streamingShown(
+				streamedText.value,
+				turnAsked.value,
+				turnTold.value,
+				props.character === 'lumi'
+		  )
 		: { text: streamedText.value, complete: false }
 )
 const partial = computed(() => streaming.value.text)
+const { call } = useFrappe()
+watch(partial, (text, before) => {
+	if (!text.trim()) return
+	lastStreamed = text
+	if (!(before || '').trim()) noteWords(currentTurn.value, true)
+})
 const checkTurn = async () => {
 	if (!props.oneQuestion || !props.session) return
 	checking.value = true
 	try {
-		const turn = (await call('lms.lms.ai.api.checked_turn', {
-			session: props.session,
-		})) as { shown?: Record<string, string>; stalled?: boolean } | null
+		const { message: turn } = await call.post<{
+			message: { shown?: Record<string, string>; stalled?: boolean } | null
+		}>('lms.lms.ai.api.checked_turn', { session: props.session })
 		checked.value = { ...checked.value, ...(turn?.shown || {}) }
 		// A lesson turn that left nothing to answer would leave the learner waiting: the tutor
 		// is nudged once to carry on. The server never flags the turn after a nudge.
@@ -657,7 +733,7 @@ const toggleListening = () => {
 	if (held.value) {
 		held.value = false
 		feed.resume(assistantReplies())
-		if (!speech.speaking.value) voiceTools.listen((text) => send(text))
+		if (!speech.speaking.value) voiceTools.listen(sendSpoken)
 	} else {
 		held.value = true
 		feed.pause()
@@ -711,7 +787,7 @@ watch(
 			held.value = true
 			return
 		}
-		if (messages.value.length) voiceTools.listen((text) => send(text))
+		if (messages.value.length) voiceTools.listen(sendSpoken)
 	}
 )
 
@@ -794,13 +870,14 @@ watch(mode, (value) => {
 
 // Every message from the learner starts a turn; what was said before it is never said again.
 // A keep-going nudge continues the same turn, so it goes straight out.
-const send = (text: string) => {
+const send = (text: string, options: { spoken?: boolean } = {}) => {
 	cancelNudge()
-	afterAnswer = text.startsWith(MOMENT_RESULT)
 	feed.newTurn(messages.value.map((message) => message.key))
 	timing.start()
-	return sendRaw(text)
+	return sendRaw(text, options)
 }
+// What the learner said aloud, sent as their reply.
+const sendSpoken = (text: string) => send(text, { spoken: true })
 
 // How long each turn takes to reach the learner, in the console, when a developer turns it on
 // with localStorage['lms.goals.timing'] = '1'. Off, it records nothing.
@@ -871,6 +948,12 @@ watch(
 			shownMoment.value = target
 	},
 	{ immediate: true }
+)
+
+// The stage keeps the exercise it showed first; its copy in the messages is the current one,
+// which carries a key Lumi fixed since.
+const stageMoment = computed(() =>
+	currentMomentCopy(messages.value, shownMoment.value)
 )
 
 // An exercise is answered by tapping, so the mic waits instead of recording silence.
@@ -984,15 +1067,20 @@ const onComposerKey = (event: KeyboardEvent) => {
 	}
 }
 
-const saySimpler = (message: ChatMessage) => {
-	if (running.value || props.disabled) return
+// Only Lumi's latest message can be said simpler: an older one, or the line above an exercise,
+// took the talk back to a point the learner had already passed.
+const canSimplify = (message: ChatMessage) => {
+	if (!props.messageActions.includes('simpler') || message.moments?.length)
+		return false
 	const latest = messages.value
 		.filter((item) => item.role === 'assistant' && item.text)
 		.at(-1)
-	if (latest?.key === message.key)
-		return send(__('Can you say that more simply?'))
-	const gist = message.text.replace(/\s+/g, ' ').trim().slice(0, 120)
-	send(__('Can you say this more simply? "{0}"', [gist]))
+	return latest?.key === message.key
+}
+
+const saySimpler = () => {
+	if (running.value || props.disabled) return
+	send(__('Can you say that more simply?'))
 }
 
 const replay = (message: ChatMessage) => {
@@ -1025,15 +1113,23 @@ watch(running, (busy) => {
 	send(text)
 })
 
+// The replies the server holds. One still on its way is on screen but not counted: a role-play
+// that counted it could offer its grade before the last reply was part of the conversation.
+const taken = computed(() =>
+	messages.value
+		.filter((message) => message.role === 'user' && message.key !== SENDING)
+		.map((message) => message.text)
+)
 watch(
-	() => [messages.value.length, partial.value, running.value, props.done],
+	() => [
+		messages.value.length,
+		taken.value.length,
+		partial.value,
+		running.value,
+		props.done,
+	],
 	async () => {
-		emit(
-			'messages',
-			messages.value
-				.filter((message) => message.role === 'user')
-				.map((message) => message.text)
-		)
+		emit('messages', taken.value)
 		await nextTick()
 		scroller.value?.scrollTo({ top: scroller.value.scrollHeight })
 	}
